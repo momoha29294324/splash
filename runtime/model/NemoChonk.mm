@@ -1815,6 +1815,8 @@ struct NemoChonk::Impl final {
   Weights weights;
   ops::HybridText text;
   static constexpr uint32_t verifyRows = 1 + maxExternalProposals;
+  // The draft samples at this part of the request's temperature.
+  float draftSharpness = std::getenv("NANO_DRAFT_TEMP") ? float(std::atof(std::getenv("NANO_DRAFT_TEMP"))) : 1.0f;
 
   struct ImageRow {
     uint32_t offset, count;
@@ -2514,7 +2516,7 @@ struct NemoChonk::Impl final {
                   .chain = 0,
                   .children = 1,
                   .calibration = {},
-                  .temperature = item.options.invTemperature > 0.0f ? (1.0f / item.options.invTemperature) : 0.0f,
+                  .temperature = item.options.invTemperature > 0.0f ? draftSharpness / item.options.invTemperature : 0.0f,
                   .noise = item.options.seed};
       verifyMetaPtr[p * 4 + 0] = L.batchRowOffset;
       verifyMetaPtr[p * 4 + 1] = item.proposals;
@@ -2827,6 +2829,14 @@ struct NemoChonk::Impl final {
         // Shortcut MoE reads the pre-mixer residual, so routing runs first and
         // SSD expert loads overlap with this layer's mixer and shared FFN.
         text.routedPrepare(graph, rw, totalRows);
+        // The next expert layer's routes, guessed from the residual this
+        // layer starts from, give its reads a whole layer's time.
+        const Layer *next = nullptr;
+        static const bool foresees = !std::getenv("NANO_NO_FORESEE");
+        if (foresees && ggufTarget && !isPrefillStep && totalRows <= ops::HybridText::kForeseenRows)
+          for (size_t n = layerIdx + 1; n < weights.layers.size() && !next; ++n)
+            if (weights.layers[n].ffn && weights.layers[n].ffn->shortcut) next = &weights.layers[n];
+        if (next) text.foresee(graph, next->ffn->shortcut->reader, next->ffn->shortcut->weights, totalRows);
         rw.stream->addLoad(graph, rw.streamLayer, totalRows, isPrefillStep, text.routesBuffer(), text.tileDescsBuffer(),
                            [&] {
                              if (layer.mixer) {
@@ -2837,7 +2847,7 @@ struct NemoChonk::Impl final {
                              }
                              if (!inputReady) emitRead(ffn.reader, text.input);
                              text.dense(graph, ffn.up, ffn.down, totalRows);
-                           });
+                           }, next ? text.foreseenRoutes() : MetalBuffer{});
         text.routedExecute(graph, rw, totalRows);
         pendingWriter = &ffn.writer;
         continue;
