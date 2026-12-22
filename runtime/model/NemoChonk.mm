@@ -30,6 +30,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -2590,13 +2592,34 @@ struct NemoChonk::Impl final {
   // Runs one lane's draft as a command of its own and lets the caller keep
   // the rows worth verifying: with streamed experts each verified row costs
   // about a third of a pass, so an unlikely one is better left out.
+  // Host time around the GPU's, printed a line every 100 steps (NANO_CHRONO).
+  struct Chrono final {
+    using Clock = std::chrono::steady_clock;
+    const bool on = std::getenv("NANO_CHRONO") != nullptr;
+    std::array<double, 8> sum{};
+    Clock::time_point passEnd{};
+    uint32_t steps = 0;
+    static double since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+    void step() {
+      if (!on || ++steps % 20u) return;
+      std::fprintf(stderr, "CHRONO brouillon : graphe %.2f, envoi+attente %.2f (GPU %.2f) | passe : graphe %.2f, envoi %.2f ms | fin de passe -> brouillon %.2f, brouillon -> passe %.2f\n",
+                   sum[0] / 20, sum[1] / 20, sum[2] / 20, sum[3] / 20, sum[4] / 20, sum[5] / 20, sum[6] / 20);
+      sum = {};
+    }
+  } chrono;
   uint32_t draftAhead(const LaneSubmit &item) {
+    const auto begin = Chrono::Clock::now();
     CommandGraph graph(256);
     const uint32_t lane = item.lane;
     encodePendingDraftContext(graph, {&lane, 1});
     lanes[lane].batchRowOffset = 0;
     encodeDraft(graph, {&item, 1}, {0});
-    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    if (chrono.passEnd != Chrono::Clock::time_point{}) chrono.sum[5] += Chrono::since(chrono.passEnd);
+    chrono.sum[0] += Chrono::since(begin);
+    const auto sent = Chrono::Clock::now();
+    chrono.sum[2] += backend.submitCommandAsync(graph.command()).wait().gpuSeconds * 1e3;
+    chrono.sum[1] += Chrono::since(sent);
+    chrono.passEnd = Chrono::Clock::now();
     const uint32_t size = static_cast<const uint32_t *>(dflashSelector.treeSizes.contents())[0];
     const uint32_t drawn = size > 1 ? std::min<uint32_t>(item.proposals, size - 1) : 0u;
     std::array<NemoDraftRow, SPLASH_DRAFT_PROPOSAL_TOKENS> rows{};
@@ -2681,6 +2704,7 @@ struct NemoChonk::Impl final {
       totalRows += rows;
     }
 
+    const auto begin = Chrono::Clock::now();
     CommandGraph graph(1024);
 
     if (hasExternalDraft) {
@@ -3056,7 +3080,17 @@ struct NemoChonk::Impl final {
       }
     }
 
+    chrono.sum[3] += Chrono::since(begin);
+    const auto sent = Chrono::Clock::now();
+    if (chrono.passEnd != Chrono::Clock::time_point{}) chrono.sum[6] += Chrono::since(chrono.passEnd);
+    if (chrono.on)
+      completion = [this, done = std::move(completion)] {
+        chrono.passEnd = Chrono::Clock::now();
+        if (done) done();
+      };
     auto ticket = backend.submitCommandAsync(graph.command(), std::move(completion));
+    chrono.sum[4] += Chrono::since(sent);
+    chrono.step();
     for (const auto &item : batch) lanes[item.lane].used += lanes[item.lane].batchRows;
     return ticket;
   }
