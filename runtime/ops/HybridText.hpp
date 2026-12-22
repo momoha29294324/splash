@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <string>
 
 namespace splash::ops {
 
@@ -52,7 +53,17 @@ struct ExpertMatrix final {
   metal::MetalBuffer codes, scales;
 };
 
-// Streamed MXFP4 routed expert store interface (implemented by
+// One matrix of a streamed layer's experts: its kernels' format suffix (empty
+// for MXFP4) and its place in the layer's slots.
+struct LatentMatrixSlot final {
+  std::string suffix;
+  LatentSlotParams at{};
+};
+struct LatentExpertSlots final {
+  LatentMatrixSlot expand, contract;
+};
+
+// Streamed routed expert store interface (implemented by
 // model::LatentExpertStore). Keeps runtime/ops free of model dependencies.
 class LatentExpertStream {
 public:
@@ -61,6 +72,7 @@ public:
                        const metal::MetalBuffer &routes, const metal::MetalBuffer &tileDescs,
                        const std::function<void()> &beside = {}) const = 0;
   [[nodiscard]] virtual metal::MetalBuffer slotTable(uint32_t layer) const = 0;
+  [[nodiscard]] virtual const LatentExpertSlots &expertSlots(uint32_t layer) const = 0;
   [[nodiscard]] virtual std::shared_ptr<const std::vector<metal::MetalBuffer>> liveChunks() const = 0;
 };
 
