@@ -357,6 +357,14 @@ void HybridText::embed(CommandGraph &graph, const MetalBuffer &tokens, const Tex
             {WIDE_WIDTH / 256, rows, 1});
 }
 
+void HybridText::embedRowsAt(CommandGraph &graph, const MetalBuffer &ids, const MetalBuffer &table,
+                             uint32_t rows) const {
+  if (!rows || rows > capacity_) throw std::invalid_argument("invalid embedding rows");
+  requireBytes(ids, uint64_t{rows} * 4, "token row order");
+  requireBytes(table, uint64_t{rows} * WIDE_WIDTH * 2, "token rows");
+  graph.add("wide_embed", {ids, table, streams}, {WIDE_WIDTH / 256, rows, 1});
+}
+
 void HybridText::embedRowsQ8(CommandGraph &graph, const MetalBuffer &tokens, const TextMatrix &table,
                              const MetalBuffer &out, uint32_t rows) const {
   if (!rows) throw std::invalid_argument("invalid embedding rows");

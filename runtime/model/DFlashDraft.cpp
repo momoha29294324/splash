@@ -408,6 +408,16 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
   // bf16 activations. It runs in one plan or in passes, as the target's
   // head does (ops::Linear::addHead), whose passes leave no table.
   const ops::Linear &target = operators_.decodeLinear();
+  if (lentHead) {
+    const auto plan = linear.plan(weights_.selectorProjection, rows);
+    const auto table = ops::Normalization::addRms(graph, buffers.normalized, weights_.finalNorm, buffers.finalHidden,
+                                                  layout.hiddenSize, rows, scratch, plan.input());
+    linear.add(graph,
+               {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch, .prepared = table},
+               weights_.selectorProjection, plan);
+    lentHead(graph, buffers.finalHidden, buffers.logits, rows);
+    return;
+  }
   ops::PreparedInput prepared = ops::Normalization::addRms(
       graph, buffers.normalized, weights_.finalNorm, buffers.finalHidden, layout.hiddenSize, rows, scratch,
       target.headInput(vocabularies_.front().head, rows));

@@ -26,33 +26,40 @@ struct NemoDraftRow final {
 class DraftPacer final {
 public:
   // Rows to verify of a draft, whose confidences it remembers for noteResult.
+  // It may look at a row's distribution but never at the token drawn from it:
+  // leaving a row out because of its draw would hand its chance to other
+  // tokens, and the text would no longer follow the target's distribution.
   uint32_t keep(std::span<const NemoDraftRow> rows) {
     double reach = 1.0;
     uint32_t kept = 0;
+    // Now and then a row is verified whatever its chance, so that a bin left
+    // out is measured again.
+    const uint32_t least = ++kept_ % 24u == 0u ? 1u : 0u;
     for (; kept < rows.size() && kept < last_.size(); ++kept) {
       last_[kept] = bin(rows[kept]);
       reach *= accept_[last_[kept]].rate();
-      if (reach < rate_ * rowMs()) break;
+      if (kept >= least && reach < rate() * rowMs()) break;
     }
     return kept;
   }
   // Whether to draft at all: after passes whose drafts did not pay for
   // themselves, only one in a few does.
   bool drafts() {
-    if (gain_ >= rate_ * draftMs()) return true;
+    if (gain_ >= rate() * draftMs()) return true;
     if (++skipped_ < 8u) return false;
     skipped_ = 0;
     return true;
   }
   void noteResult(uint32_t verified, uint32_t accepted, bool stopped) {
     for (uint32_t j = 0; j < std::min(verified, accepted + (stopped ? 0u : 1u)); ++j) accept_[last_[j]].note(j < accepted);
-    gain_ += 0.05 * (double(accepted) - rate_ * rowMs() * verified - gain_);
+    gain_ += 0.05 * (double(accepted) - rate() * rowMs() * verified - gain_);
   }
   // The time from one decode step to the next, which verified `rows` drafted
   // tokens (`drafted`: after a draft) and brought `tokens`.
   void noteStep(double ms, bool drafted, uint32_t rows, uint32_t tokens) {
     if (ms <= 0.0 || ms > 4.0 * (base_ + 7.0 * rowMs())) return;
-    rate_ += 0.02 * (tokens / ms - rate_);
+    tokens_ = 0.98 * tokens_ + tokens;
+    ms_ = 0.98 * ms_ + ms;
     if (!drafted && !rows) {
       plain_ += 0.05 * (ms - plain_);
       return;
@@ -72,7 +79,8 @@ public:
   double rowMs() const { return slope_; }
   double draftMs() const { return std::clamp(base_ - plain_, 3.0, 25.0); }
   double baseMs() const { return base_; }
-  double rate() const { return rate_; }
+  // Tokens a millisecond, of all the recent steps together.
+  double rate() const { return tokens_ / ms_; }
 
 private:
   struct Tally final {
@@ -83,27 +91,25 @@ private:
       tried = 0.995 * tried + 1.0;
     }
   };
-  static constexpr uint32_t kBins = 10;
+  static constexpr uint32_t kBins = 20;
   static uint32_t bin(const NemoDraftRow &r) {
-    const uint32_t b = std::min<uint32_t>(kBins - 1u, static_cast<uint32_t>(std::max(0.0f, r.top) * kBins));
-    return b + (r.probability >= r.top ? 0u : kBins);
+    return std::min<uint32_t>(kBins - 1u, static_cast<uint32_t>(std::max(0.0f, r.top) * kBins));
   }
-  static std::array<Tally, 2 * kBins> prior() {
-    std::array<Tally, 2 * kBins> t{};
+  static std::array<Tally, kBins> prior() {
+    std::array<Tally, kBins> t{};
     for (uint32_t b = 0; b < kBins; ++b) {
       const double top = (b + 0.5) / kBins;
-      t[b] = {6.0 * (0.15 + 0.8 * top), 6.0};
-      t[kBins + b] = {6.0 * 0.4 * (1.0 - 0.5 * top), 6.0};
+      t[b] = {6.0 * (0.2 + 0.75 * top), 6.0};
     }
     return t;
   }
-  std::array<Tally, 2 * kBins> accept_ = prior();
+  std::array<Tally, kBins> accept_ = prior();
   std::array<uint32_t, 8> last_{};
   double slope_ = 12.0, base_ = 50.0, plain_ = 42.0;
-  double rate_ = 0.025; // tokens a millisecond
+  double tokens_ = 30.0, ms_ = 1200.0;
   double gain_ = 0.6;   // tokens a draft brought beyond its rows' time
   double n_ = 8.0, x_ = 12.0, y_ = 8.0 * 50.0 + 12.0 * 12.0, xx_ = 28.0, xy_ = 12.0 * 50.0 + 28.0 * 12.0;
-  uint32_t skipped_ = 0;
+  uint32_t skipped_ = 0, kept_ = 0;
 };
 
 } // namespace splash::model

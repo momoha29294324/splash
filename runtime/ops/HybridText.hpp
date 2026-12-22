@@ -125,6 +125,9 @@ public:
              uint32_t rows) const;
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const TextMatrix &table,
              uint32_t rows) const;
+  // Rows ids[i] of a BF16 table of `capacity` rows and fewer, one a token.
+  void embedRowsAt(metal::CommandGraph &graph, const metal::MetalBuffer &ids, const metal::MetalBuffer &table,
+                   uint32_t rows) const;
   void embedRowsQ8(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const TextMatrix &table,
                    const metal::MetalBuffer &out, uint32_t rows) const;
   void read(metal::CommandGraph &graph, const WideReader &reader, const metal::MetalBuffer &out, uint32_t rows) const;

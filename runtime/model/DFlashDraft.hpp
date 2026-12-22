@@ -13,6 +13,7 @@
 #include "ops/Normalization.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <array>
 #include <memory>
 #include <span>
@@ -315,6 +316,12 @@ public:
                const ops::ExecutionPlans &operators, const ops::Projection &head,
                ops::DraftVocabulary subset, ops::LogitFinishValues finish, ops::StopTokens stopTokens,
                ops::DraftVocabulary narrowSubset = {});
+
+  // Computes the head's fp32 logits in place of `head`, whose weights are then
+  // only a shape: a target whose own head has kernels of its own layout lends
+  // it rather than keeping a second copy. Called with the final normed rows,
+  // the logits and the row count.
+  std::function<void(metal::CommandGraph &, const metal::MetalBuffer &, const metal::MetalBuffer &, uint32_t)> lentHead;
 
   // A lane's tokens that choose the vocabulary of its steps: the last of the
   // tokens it read and its anchor (proposesFrom).

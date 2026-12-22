@@ -25,6 +25,8 @@
 
 #import <Foundation/Foundation.h>
 
+#include <sys/mman.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -778,6 +780,9 @@ void checkPixtralGgufMetadata(const GgufFile &file) {
 
 class GgufLoader final {
 public:
+  // The token table stays in its file, whose rows the caller reads.
+  bool hostEmbedding_ = false;
+
   GgufLoader(const GgufFile &target, const GgufFile *mtp, WeightImages *storage, MetalBackend *backend = nullptr,
              bool quantizeTrunk = false, std::vector<std::vector<LatentExpertSource>> *streamSources = nullptr)
       : target_(target), mtp_(mtp), storage_(storage), backend_(backend), quantizeTrunk_(quantizeTrunk),
@@ -1107,6 +1112,7 @@ private:
   }
 
   TextMatrix embeddingMatrix(const GgufFile &file, const std::string &name, uint32_t out, uint32_t in) {
+    if (hostEmbedding_) return {{}, out, in};
     const GgufTensor &t =
         requireTensor(file, name, {in, out}, {ggml::kBF16, ggml::kQ8_0, kGgmlQ4K, kGgmlQ5K, kGgmlQ6K});
     countTrunk(t.type == ggml::kBF16 ? ggml::kBF16 : ggml::kQ8_0, out, in);
@@ -1714,6 +1720,10 @@ bool NemoChonk::trunkIsQ8(const std::filesystem::path &directory) {
       if (tensor.name != "token_embd.weight" && tensor.name.find("_exps.") == std::string::npos &&
           (tensor.type == kGgmlQ4K || tensor.type == kGgmlQ5K))
         saved += tensor.elements() / 32u * 34u - tensor.bytes;
+    // The token table stays in its file and a native head serves the draft too.
+    if (const GgufTensor *head = headers.file().find("output.weight"); head && (head->type == kGgmlQ4K || head->type == kGgmlQ5K))
+      saved += head->bytes;
+    saved += uint64_t{vocabulary} * WIDE_WIDTH / 32u * 34u;
     trunkSavedBytes = saved;
     return true;
   } catch (...) {
@@ -1829,6 +1839,45 @@ struct NemoChonk::Impl final {
     MetalBuffer pendingContextHidden;
   };
 
+  // The rows of the token table a command reads, taken from its file by the
+  // host: a pass uses a few of 262144, so the table is not kept in memory.
+  struct TokenRows final {
+    const GgufTensor &tensor;
+    uint64_t rowBytes;
+    void *map = MAP_FAILED;
+    size_t mapBytes = 0;
+    const uint8_t *rows = nullptr;
+    explicit TokenRows(const GgufFile &file)
+        : tensor(file.require("token_embd.weight")), rowBytes(tensor.bytes / vocabulary) {
+      const WeightSource &source = file.source(tensor.file);
+      const uint64_t at = source.dataOffset() + tensor.offset, start = at & ~uint64_t{16383};
+      mapBytes = at - start + tensor.bytes;
+      map = mmap(nullptr, mapBytes, PROT_READ, MAP_SHARED, source.descriptor(), static_cast<off_t>(start));
+      if (map == MAP_FAILED) throw WeightStoreError("cannot map the token table");
+      madvise(map, mapBytes, MADV_RANDOM);
+      rows = static_cast<const uint8_t *>(map) + (at - start);
+    }
+    TokenRows(const TokenRows &) = delete;
+    TokenRows &operator=(const TokenRows &) = delete;
+    ~TokenRows() {
+      if (map != MAP_FAILED) munmap(map, mapBytes);
+    }
+    void read(std::span<const uint32_t> ids, uint16_t *out) const {
+      const size_t workers = ids.size() >= 64 ? 8 : 1, chunk = (ids.size() + workers - 1) / workers;
+      auto run = [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i)
+          convertRawToBf16(tensor.type, rows + ids[i] * rowBytes, out + i * WIDE_WIDTH, 1, WIDE_WIDTH);
+      };
+      std::vector<std::thread> threads;
+      for (size_t w = 1; w < workers; ++w)
+        if (w * chunk < ids.size()) threads.emplace_back(run, w * chunk, std::min(ids.size(), (w + 1) * chunk));
+      run(0, std::min(ids.size(), chunk));
+      for (auto &t : threads) t.join();
+    }
+  };
+  std::unique_ptr<TokenRows> tokenRows;
+  MetalBuffer tokenTable, tokenOrder;
+
   std::unique_ptr<ops::Pixtral> encoder;
   std::vector<Lane> lanes;
   std::vector<ops::SparseHistory> history;
@@ -1927,8 +1976,12 @@ struct NemoChonk::Impl final {
       if (expertStreaming.memoryBytes > 0) {
         std::vector<std::vector<LatentExpertSource>> streamSources;
         streamSources.reserve(expertLayers);
-        weights = GgufLoader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk, &streamSources)
-                      .load(&hasPredictor, hasExternalDraft);
+        GgufLoader loader(ggufTarget->file(), mtpFile, &storage, &backend, quantizeTrunk, &streamSources);
+        if (hasExternalDraft && numLanes == 1) {
+          loader.hostEmbedding_ = true;
+          tokenRows = std::make_unique<TokenRows>(ggufTarget->file());
+        }
+        weights = loader.load(&hasPredictor, hasExternalDraft);
         uint32_t targetMoELayers = 0;
         for (const auto &l : weights.layers)
           if (l.ffn && l.ffn->shortcut) ++targetMoELayers;
@@ -2052,16 +2105,33 @@ struct NemoChonk::Impl final {
         }
         checkHeadSource = [owner = ggufTarget] { owner->checkUnchanged(); };
       }
-      headPlan->image = headBuilder.finish();
-      WeightFile headFile = loadImage(backend, storage, "draft/", {headPlan, &headPlan->image},
-                                      std::move(checkHeadSource));
-      dflashHead = readBlockProjection(headFile, vocabulary, WIDE_WIDTH, "output-draft");
-      headFile.finish();
+      if (weights.output.trunkFormat) {
+        // The target's own rows, which lentHead reads: as many bytes as the
+        // planes of their format, whose shape is all this one gives.
+        const uint32_t format = weights.output.trunkFormat[1] == '4' ? GGUF_FMT_Q4K : GGUF_FMT_Q5K;
+        const GgufPlaneBytes bytes = ggufPlaneBytes(kQuantFormats[format], vocabulary, WIDE_WIDTH);
+        const auto &rowsBuffer = weights.output.values;
+        dflashHead = {vocabulary, WIDE_WIDTH,
+                      ops::BlockWeights{{ops::QuantizedSegment::planes(
+                          format, vocabulary, WIDE_WIDTH, backend.view(rowsBuffer, 0, bytes.plane0),
+                          bytes.plane1 ? backend.view(rowsBuffer, bytes.plane0, bytes.plane1) : MetalBuffer{},
+                          backend.view(rowsBuffer, bytes.plane0 + bytes.plane1, bytes.meta))}}};
+      } else {
+        headPlan->image = headBuilder.finish();
+        WeightFile headFile = loadImage(backend, storage, "draft/", {headPlan, &headPlan->image},
+                                        std::move(checkHeadSource));
+        dflashHead = readBlockProjection(headFile, vocabulary, WIDE_WIDTH, "output-draft");
+        headFile.finish();
+      }
       dflashHead.destination = ops::FloatOutput::Float32;
 
       dflashPlans = std::make_unique<ops::ExecutionPlans>(backend.capabilities(), ops::Int8Activations::Off);
       dflash = std::make_unique<DFlashDraft>(dflashWeights, backend, *dflashPlans, dflashHead, ops::DraftVocabulary{},
                                              ops::LogitFinishValues{0.0f, vocabulary}, ops::StopTokens{});
+      if (weights.output.trunkFormat)
+        dflash->lentHead = [this](CommandGraph &graph, const MetalBuffer &in, const MetalBuffer &out, uint32_t rowCount) {
+          text.project(graph, weights.output, in, out, rowCount, true);
+        };
       dflashStateTracker = std::make_shared<StateAllocationTracker>();
 
       const auto &dl = dflashLayout;
@@ -2192,6 +2262,11 @@ struct NemoChonk::Impl final {
     prevReadouts = shared(backend, uint64_t{numLanes} * rowBytes, "previous target readouts");
     batchReadout = shared(backend, uint64_t{paddedRows} * rowBytes, "batch target readouts");
     targetIds = shared(backend, uint64_t{rows} * 4, "batch token IDs");
+    if (tokenRows) {
+      tokenTable = shared(backend, uint64_t{rows} * rowBytes, "batch token rows");
+      tokenOrder = shared(backend, uint64_t{rows} * 4, "batch token order");
+      for (uint32_t i = 0; i < rows; ++i) static_cast<uint32_t *>(tokenOrder.contents())[i] = i;
+    }
     anchorIds = shared(backend, uint64_t{numLanes} * 4, "anchor token IDs");
     draftIds = shared(backend, uint64_t{1 + predictionDepth} * numLanes * 4, "draft token IDs");
     // A mixed batch gathers every verification row, up to eight per lane.
@@ -2459,7 +2534,11 @@ struct NemoChonk::Impl final {
                          dflashDecode.ropeSin,
                          {.target_rows = 0, .draft_rows = P * SPLASH_TARGET_VERIFY_ROWS, .target_scale = 1.0f},
                          numLanes * SPLASH_TARGET_VERIFY_ROWS);
-    if (weights.embedding.isQ8()) {
+    if (tokenRows) {
+      tokenRows->read({inTokPtr, P * qRows}, static_cast<uint16_t *>(tokenTable.contents()));
+      ops::RowCopy::add(graph, tokenTable, {0u, WIDE_WIDTH, 0u}, dflashDecode.hidden[0], {0u, WIDE_WIDTH, 0u}, P * qRows,
+                        WIDE_WIDTH);
+    } else if (weights.embedding.isQ8()) {
       text.embedRowsQ8(graph, dflashInputTokens, weights.embedding, dflashDecode.hidden[0], P * qRows);
     } else {
       ops::Embedding::add(graph, dflashInputTokens,
@@ -2500,6 +2579,7 @@ struct NemoChonk::Impl final {
         if (ids[c] == rows[j].token) rows[j].probability = probs[c];
       }
     }
+    if (!item.options.keepRows) return drawn;
     return std::min(drawn, (*item.options.keepRows)({rows.data(), drawn}));
   }
 
@@ -2537,7 +2617,8 @@ struct NemoChonk::Impl final {
     // holds the kept rows alone, as external proposals do.
     LaneSubmit kept;
     bool drafted = false;
-    if (hasExternalDraft && phase == Phase::Decode && batch.size() == 1 && batch[0].proposals && batch[0].options.keepRows) {
+    if (hasExternalDraft && phase == Phase::Decode && batch.size() == 1 && batch[0].proposals &&
+        (batch[0].options.keepRows || tokenRows)) {
       kept = batch[0];
       kept.proposals = draftAhead(kept);
       batch = {&kept, 1};
@@ -2644,7 +2725,13 @@ struct NemoChonk::Impl final {
       text.packVerifyIds(graph, anchorIds, draftIds, packVerifyMeta, targetIds, P);
     }
     // 2. Batched target forward pass across all lanes' rows.
-    text.embed(graph, targetIds, weights.embedding, totalRows);
+    if (tokenRows) {
+      // The draft's rows went through this table in a command that is over.
+      tokenRows->read({targetIdPtr, totalRows}, static_cast<uint16_t *>(tokenTable.contents()));
+      text.embedRowsAt(graph, tokenOrder, tokenTable, totalRows);
+    } else {
+      text.embed(graph, targetIds, weights.embedding, totalRows);
+    }
     std::vector<ops::AttentionLane> targetLanes;
     targetLanes.reserve(batch.size());
     for (const auto &item : batch) {
@@ -3124,6 +3211,11 @@ void NemoChonk::commit(uint32_t acceptedProposals, uint32_t laneIndex, bool copy
 void NemoChonk::finishStep(uint32_t laneIndex, bool copyLogits) {
   auto &L = impl_->laneAt(laneIndex);
   if (!L.batchRows) return;
+  // Rows a draft left empty after all: the step stands on its first row.
+  if (L.pending) {
+    commit(0, laneIndex, copyLogits);
+    return;
+  }
   const auto *srcReadout = static_cast<const uint8_t *>(impl_->batchReadout.contents()) +
                            uint64_t{L.batchRowOffset + L.batchRows - 1} * Impl::rowBytes;
   auto *dstReadout = static_cast<uint8_t *>(impl_->prevReadouts.contents()) + uint64_t{laneIndex} * Impl::rowBytes;

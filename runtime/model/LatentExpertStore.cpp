@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -178,6 +179,9 @@ std::vector<uint8_t> &readBuffer(uint64_t bytes) {
 
 uint64_t readBlocks(const AlignedRead &ar, const MatrixLayout &matrix, uint64_t first, uint64_t count,
                     uint8_t *slotPtr, bool useCache) {
+  // Timing only: the pass without its reads, whose output is wrong.
+  static const bool skip = std::getenv("NANO_SKIP_READS") != nullptr;
+  if (skip) return ar.readLen;
   auto &raw = readBuffer(ar.readLen);
   const WeightSource *file = (useCache && ar.cachedFile) ? ar.cachedFile : ar.file;
   file->readFile(ar.alignedStart, {raw.data(), ar.readLen});
