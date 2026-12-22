@@ -149,7 +149,9 @@ struct ResidentDecoder::Sequence final {
       if (!maxCap) return 0;
       static const char *fixed = std::getenv("NANO_FIXED_DRAFT");
       if (fixed) return std::min<uint32_t>(static_cast<uint32_t>(std::atoi(fixed)), maxCap);
-      if (pacer) return pacer->drafts() ? maxCap : 0u;
+      // Deeper rows are seldom worth a pass's reads, and the draft's head runs
+      // over each row asked of it.
+      if (pacer) return pacer->drafts() ? std::min(maxCap, 3u) : 0u;
       if (draftCooldown > 0) {
         --draftCooldown;
         if (draftCooldown > 0) return 0;

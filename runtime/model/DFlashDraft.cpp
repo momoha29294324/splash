@@ -415,7 +415,8 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
     linear.add(graph,
                {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch, .prepared = table},
                weights_.selectorProjection, plan);
-    lentHead(graph, buffers.finalHidden, buffers.logits, rows);
+    // One lane's rows past its depth propose nothing: they keep no logits.
+    lentHead(graph, buffers.finalHidden, buffers.logits, lanes == 1 ? std::min(rows, step.lanes[0].depth) : rows);
     return;
   }
   ops::PreparedInput prepared = ops::Normalization::addRms(
