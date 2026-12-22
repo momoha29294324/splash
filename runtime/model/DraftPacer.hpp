@@ -1,0 +1,109 @@
+#pragma once
+
+// How many of a draft's rows are worth verifying, learned while decoding. A
+// verified row of a model with streamed experts costs a good part of a pass,
+// as its experts are read too, and how much depends on the Mac. So the pacer
+// measures what a pass and a row take, and how often rows of each confidence
+// are accepted, and keeps a row when the tokens it should bring outweigh those
+// the same time brings otherwise.
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <span>
+
+namespace splash::model {
+
+// One drafted token: its probability in the draft's distribution and that of
+// the likeliest token there.
+struct NemoDraftRow final {
+  uint32_t token = 0;
+  float probability = 0.0f;
+  float top = 0.0f;
+};
+
+class DraftPacer final {
+public:
+  // Rows to verify of a draft, whose confidences it remembers for noteResult.
+  uint32_t keep(std::span<const NemoDraftRow> rows) {
+    double reach = 1.0;
+    uint32_t kept = 0;
+    for (; kept < rows.size() && kept < last_.size(); ++kept) {
+      last_[kept] = bin(rows[kept]);
+      reach *= accept_[last_[kept]].rate();
+      if (reach < rate_ * rowMs()) break;
+    }
+    return kept;
+  }
+  // Whether to draft at all: after passes whose drafts did not pay for
+  // themselves, only one in a few does.
+  bool drafts() {
+    if (gain_ >= rate_ * draftMs()) return true;
+    if (++skipped_ < 8u) return false;
+    skipped_ = 0;
+    return true;
+  }
+  void noteResult(uint32_t verified, uint32_t accepted, bool stopped) {
+    for (uint32_t j = 0; j < std::min(verified, accepted + (stopped ? 0u : 1u)); ++j) accept_[last_[j]].note(j < accepted);
+    gain_ += 0.05 * (double(accepted) - rate_ * rowMs() * verified - gain_);
+  }
+  // The time from one decode step to the next, which verified `rows` drafted
+  // tokens (`drafted`: after a draft) and brought `tokens`.
+  void noteStep(double ms, bool drafted, uint32_t rows, uint32_t tokens) {
+    if (ms <= 0.0 || ms > 4.0 * (base_ + 7.0 * rowMs())) return;
+    rate_ += 0.02 * (tokens / ms - rate_);
+    if (!drafted && !rows) {
+      plain_ += 0.05 * (ms - plain_);
+      return;
+    }
+    if (!drafted) return;
+    constexpr double keepOld = 0.985;
+    const double x = rows;
+    n_ = keepOld * n_ + 1.0;
+    x_ = keepOld * x_ + x;
+    y_ = keepOld * y_ + ms;
+    xx_ = keepOld * xx_ + x * x;
+    xy_ = keepOld * xy_ + x * ms;
+    const double spread = n_ * xx_ - x_ * x_;
+    if (spread > 0.05 * n_ * n_) slope_ = std::clamp((n_ * xy_ - x_ * y_) / spread, 2.0, 40.0);
+    base_ = std::max(5.0, (y_ - slope_ * x_) / n_);
+  }
+  double rowMs() const { return slope_; }
+  double draftMs() const { return std::clamp(base_ - plain_, 3.0, 25.0); }
+  double baseMs() const { return base_; }
+  double rate() const { return rate_; }
+
+private:
+  struct Tally final {
+    double accepted = 0.0, tried = 0.0;
+    double rate() const { return accepted / tried; }
+    void note(bool ok) {
+      accepted = 0.995 * accepted + (ok ? 1.0 : 0.0);
+      tried = 0.995 * tried + 1.0;
+    }
+  };
+  static constexpr uint32_t kBins = 10;
+  static uint32_t bin(const NemoDraftRow &r) {
+    const uint32_t b = std::min<uint32_t>(kBins - 1u, static_cast<uint32_t>(std::max(0.0f, r.top) * kBins));
+    return b + (r.probability >= r.top ? 0u : kBins);
+  }
+  static std::array<Tally, 2 * kBins> prior() {
+    std::array<Tally, 2 * kBins> t{};
+    for (uint32_t b = 0; b < kBins; ++b) {
+      const double top = (b + 0.5) / kBins;
+      t[b] = {6.0 * (0.15 + 0.8 * top), 6.0};
+      t[kBins + b] = {6.0 * 0.4 * (1.0 - 0.5 * top), 6.0};
+    }
+    return t;
+  }
+  std::array<Tally, 2 * kBins> accept_ = prior();
+  std::array<uint32_t, 8> last_{};
+  double slope_ = 12.0, base_ = 50.0, plain_ = 42.0;
+  double rate_ = 0.025; // tokens a millisecond
+  double gain_ = 0.6;   // tokens a draft brought beyond its rows' time
+  double n_ = 8.0, x_ = 12.0, y_ = 8.0 * 50.0 + 12.0 * 12.0, xx_ = 28.0, xy_ = 12.0 * 50.0 + 28.0 * 12.0;
+  uint32_t skipped_ = 0;
+};
+
+} // namespace splash::model

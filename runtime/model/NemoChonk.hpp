@@ -2,6 +2,7 @@
 
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/LatentExperts.h"
+#include "model/DraftPacer.hpp"
 #include "model/ElasticPool.hpp"
 #include "model/ExpertStoreStats.hpp"
 #include "model/GgufImage.hpp"
@@ -11,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -24,6 +26,9 @@ namespace splash::model {
 class WeightMemory;
 
 struct NemoDraftOptions final {
+  // Runs the draft first and verifies the rows this keeps of it, 0 to all (one
+  // lane's decode step with an external draft).
+  const std::function<uint32_t(std::span<const NemoDraftRow>)> *keepRows = nullptr;
   uint32_t allowMask = 0;
   float invTemperature = 0.0f;
   uint64_t seed = 0;

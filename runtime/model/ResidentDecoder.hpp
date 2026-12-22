@@ -78,6 +78,16 @@ private:
   std::shared_ptr<std::atomic<uint32_t>> liveStates_;
   bool allocated_ = false;
   NemoChonk model_;
+  // Of one lane's decode steps, sampled and greedy: a draft's confidences
+  // mean another chance of acceptance in each.
+  std::array<DraftPacer, 2> pacers_;
+  struct PacedStep final {
+    std::chrono::steady_clock::time_point begin;
+    uint64_t request = 0;
+    bool drafted = false;
+    uint32_t rows = 0, tokens = 0;
+  };
+  std::optional<PacedStep> paced_;
   std::vector<std::optional<uint64_t>> laneOwner_;
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
 };

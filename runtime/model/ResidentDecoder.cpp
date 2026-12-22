@@ -134,7 +134,8 @@ struct ResidentDecoder::Sequence final {
   // Past the sparse key limit, each target step also pays for selection.
   bool longContext() const { return prefill + generated > SPARSE_KEYS; }
 
-  uint32_t targetProposals(uint32_t activeLanes, bool externalDraft = false, bool streamedExperts = false) {
+  uint32_t targetProposals(uint32_t activeLanes, bool externalDraft = false, bool streamedExperts = false,
+                           DraftPacer *pacer = nullptr) {
     if (limit <= generated) return 0;
     const uint32_t remaining = limit - generated;
     if (externalDraft) {
@@ -148,6 +149,7 @@ struct ResidentDecoder::Sequence final {
       if (!maxCap) return 0;
       static const char *fixed = std::getenv("NANO_FIXED_DRAFT");
       if (fixed) return std::min<uint32_t>(static_cast<uint32_t>(std::atoi(fixed)), maxCap);
+      if (pacer) return pacer->drafts() ? maxCap : 0u;
       if (draftCooldown > 0) {
         --draftCooldown;
         if (draftCooldown > 0) return 0;
@@ -800,17 +802,29 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
   active.reserve(continuing.size());
   lookupBuffers.reserve(continuing.size());
   const bool externalDraft = model_.hasExternalDraft();
+  std::function<uint32_t(std::span<const NemoDraftRow>)> keepRows;
   for (const auto &c : continuing) {
     const auto &item = items[c.itemIndex];
     auto &s = *sequences_.at(c.requestId);
     auto &result = step->results[c.itemIndex];
+    DraftPacer *pacer =
+        externalDraft && model_.streamsExperts() && activeLanes == 1 ? &pacers_[s.sampling.temperature > 0 ? 0 : 1] : nullptr;
+    if (pacer) {
+      const auto now = std::chrono::steady_clock::now();
+      if (paced_ && paced_->request == c.requestId)
+        pacer->noteStep(std::chrono::duration<double, std::milli>(now - paced_->begin).count(), paced_->drafted,
+                        paced_->rows, paced_->tokens);
+      paced_ = PacedStep{now, c.requestId};
+    } else {
+      paced_.reset();
+    }
     const uint32_t usedNow = model_.length(c.lane);
     const uint32_t pageCap = std::min<uint32_t>(
         static_cast<uint32_t>(item.pageTable.size()) * kv::kPageTokens, model_.context());
     const uint32_t room = pageCap > usedNow + 1 ? (pageCap - usedNow - 1) : 0u;
     uint32_t count =
         (externalDraft || model_.hasPredictor())
-            ? std::min(s.targetProposals(activeLanes, externalDraft, model_.streamsExperts()), room)
+            ? std::min(s.targetProposals(activeLanes, externalDraft, model_.streamsExperts(), pacer), room)
             : 0u;
     uint32_t extCount = 0;
     std::array<uint32_t, NemoChonk::maxExternalProposals> lookupToks{};
@@ -861,6 +875,17 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       draftOptions.invTemperature = static_cast<float>(1.0 / s.sampling.temperature);
       draftOptions.seed = s.random();
     }
+    if (pacer && count) {
+      keepRows = [this, pacer](std::span<const NemoDraftRow> rows) {
+        const uint32_t kept = pacer->keep(rows);
+        paced_->drafted = true;
+        paced_->rows = kept;
+        return kept;
+      };
+      if (!std::getenv("NANO_FIXED_DRAFT")) draftOptions.keepRows = &keepRows;
+    } else if (pacer) {
+      paced_->rows = extCount;
+    }
     batch.push_back({c.lane, submitTokens, true, item.pageTable, count, draftOptions, extCount});
     active.push_back({c.itemIndex, c.requestId, c.lane, totalProps, gpuArgmax, gpuFilter, sampledMtp,
                       draftOptions.allowMask, extCount > 0, externalDraft && count > 0, lookupToks});
@@ -871,8 +896,11 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
       for (const auto &e : active) {
         auto &s = *sequences_.at(e.requestId);
         auto &r = results[e.resultIndex];
-        if (!e.count) {
-          s.noteMtpSkipped();
+        const uint32_t keptRows = e.isDFlash ? model_.dflashProposalCount(e.lane) : e.count;
+        if (paced_ && paced_->request == e.requestId) paced_->tokens = 1;
+        if (!keptRows) {
+          if (!e.count) s.noteMtpSkipped();
+          else if (paced_) pacers_[s.sampling.temperature > 0 ? 0 : 1].noteResult(0, 0, false);
           if (e.gpuArgmax) {
             model_.finishStep(e.lane, false);
             const uint32_t next = model_.verifiedArgmax(0, e.lane);
@@ -888,7 +916,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
           }
           continue;
         }
-        const uint32_t verifyLimit = e.isDFlash ? model_.dflashProposalCount(e.lane) : e.count;
+        const uint32_t verifyLimit = keptRows;
         r.draftedTokens = verifyLimit;
         bool copyBonusLogits = true;
         if (e.gpuArgmax) {
@@ -972,6 +1000,11 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
             s.accept(*next, r);
             ++r.acceptedDraftTokens;
           }
+        }
+        if (paced_ && paced_->request == e.requestId) {
+          paced_->tokens = r.acceptedDraftTokens + 1;
+          if (e.isDFlash && paced_->drafted)
+            pacers_[s.sampling.temperature > 0 ? 0 : 1].noteResult(verifyLimit, r.acceptedDraftTokens, r.finished);
         }
         if (!e.isLookup && r.failure.empty() && !r.finished)
           s.noteMtpAcceptance(verifyLimit, r.acceptedDraftTokens, e.isDFlash);

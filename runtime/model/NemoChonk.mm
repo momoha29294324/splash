@@ -2411,6 +2411,98 @@ struct NemoChonk::Impl final {
     return b;
   }
 
+  // The DFlash2 pass and its selection for the lanes of `predOrder`, whose rows
+  // the target's tokens then come from (packVerifyMeta).
+  void encodeDraft(CommandGraph &graph, std::span<const LaneSubmit> batch, const std::vector<size_t> &predOrder) {
+    const uint32_t P = static_cast<uint32_t>(predOrder.size());
+    const uint32_t qRows = dflashLayout.queryRows;
+    auto *inTokPtr = static_cast<uint32_t *>(dflashInputTokens.contents());
+    auto *posPtr = static_cast<uint32_t *>(dflashDraftPositions.contents());
+    auto *verifyMetaPtr = static_cast<uint32_t *>(packVerifyMeta.contents());
+    std::array<uint32_t, maximumLanes> cacheLengths{};
+    std::array<ops::DraftTreeLane, maximumLanes> trees{};
+    for (uint32_t p = 0; p < P; ++p) {
+      const auto &item = batch[predOrder[p]];
+      auto &L = lanes[item.lane];
+      L.predSlot = p;
+      const uint32_t anchor = item.tokens[0];
+      inTokPtr[p * qRows] = anchor;
+      for (uint32_t r = 1; r < qRows; ++r)
+        inTokPtr[p * qRows + r] = dflashMaskToken;
+      for (uint32_t r = 0; r < qRows; ++r)
+        posPtr[p * SPLASH_TARGET_VERIFY_ROWS + r] = L.used + r;
+      for (uint32_t r = qRows; r < SPLASH_TARGET_VERIFY_ROWS; ++r)
+        posPtr[p * SPLASH_TARGET_VERIFY_ROWS + r] = L.used;
+      cacheLengths[p] = L.used;
+      trees[p] = {.anchor = anchor,
+                  .depth = item.proposals,
+                  .chain = 0,
+                  .children = 1,
+                  .calibration = {},
+                  .temperature = item.options.invTemperature > 0.0f ? (1.0f / item.options.invTemperature) : 0.0f,
+                  .noise = item.options.seed};
+      verifyMetaPtr[p * 4 + 0] = L.batchRowOffset;
+      verifyMetaPtr[p * 4 + 1] = item.proposals;
+      verifyMetaPtr[p * 4 + 2] = SPLASH_TARGET_VERIFY_ROWS;
+      verifyMetaPtr[p * 4 + 3] = 0u;
+    }
+    std::vector<MetalBuffer> ringKeys(P), ringValues(P);
+    for (uint32_t layer = 0; layer < dflashLayout.layers; ++layer) {
+      for (uint32_t p = 0; p < P; ++p) {
+        const auto &L = lanes[batch[predOrder[p]].lane];
+        ringKeys[p] = L.draftRing->layers()[layer].keys;
+        ringValues[p] = L.draftRing->layers()[layer].values;
+      }
+      dflashDecode.rings[layer] = ops::laneTable({ringKeys, ringValues});
+    }
+    ops::RoPE::addTables(graph, {}, dflashDraftPositions, {}, dflashInvFreq, {}, {}, dflashDecode.ropeCos,
+                         dflashDecode.ropeSin,
+                         {.target_rows = 0, .draft_rows = P * SPLASH_TARGET_VERIFY_ROWS, .target_scale = 1.0f},
+                         numLanes * SPLASH_TARGET_VERIFY_ROWS);
+    if (weights.embedding.isQ8()) {
+      text.embedRowsQ8(graph, dflashInputTokens, weights.embedding, dflashDecode.hidden[0], P * qRows);
+    } else {
+      ops::Embedding::add(graph, dflashInputTokens,
+                          ops::EmbeddingWeights(vocabulary, WIDE_WIDTH, {weights.embedding.values, GGUF_FMT_BF16}),
+                          dflashDecode.hidden[0], P * qRows);
+    }
+    dflash->addMaskRows(graph, dflashDecode.hidden[0], P);
+    ops::DraftAttention::writeLengths(dflashLengths, {cacheLengths.data(), P},
+                                      dflashPlans->draftAttention(dflashLayout.attentionShape(), P));
+    dflash->addLayers(graph, dflashDecode, P, dflashLengths);
+    std::array<std::span<const uint32_t>, maximumLanes> emptyTokens{};
+    const DFlashDraftStep dStep =
+        dflash->step({cacheLengths.data(), P}, {emptyTokens.data(), P}, {trees.data(), P});
+    dflash->addHead(graph, dflashDecode, dStep);
+    dflash->addSelection(graph, dflashSelector, dStep);
+  }
+
+  // Runs one lane's draft as a command of its own and lets the caller keep
+  // the rows worth verifying: with streamed experts each verified row costs
+  // about a third of a pass, so an unlikely one is better left out.
+  uint32_t draftAhead(const LaneSubmit &item) {
+    CommandGraph graph(256);
+    const uint32_t lane = item.lane;
+    encodePendingDraftContext(graph, {&lane, 1});
+    lanes[lane].batchRowOffset = 0;
+    encodeDraft(graph, {&item, 1}, {0});
+    static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    const uint32_t size = static_cast<const uint32_t *>(dflashSelector.treeSizes.contents())[0];
+    const uint32_t drawn = size > 1 ? std::min<uint32_t>(item.proposals, size - 1) : 0u;
+    std::array<NemoDraftRow, SPLASH_DRAFT_PROPOSAL_TOKENS> rows{};
+    const auto *tokens = static_cast<const uint32_t *>(dflashSelector.treeTokens.contents());
+    for (uint32_t j = 0; j < drawn; ++j) {
+      const auto *ids = static_cast<const uint32_t *>(dflashSelector.candidates.contents()) + uint64_t{j} * SPLASH_DRAFT_CANDIDATES;
+      const auto *probs = static_cast<const float *>(dflashSelector.treeNext.contents()) + uint64_t{j} * SPLASH_DRAFT_CANDIDATES;
+      rows[j].token = tokens[j + 1];
+      for (uint32_t c = 0; c < SPLASH_DRAFT_CANDIDATES; ++c) {
+        rows[j].top = std::max(rows[j].top, probs[c]);
+        if (ids[c] == rows[j].token) rows[j].probability = probs[c];
+      }
+    }
+    return std::min(drawn, (*item.options.keepRows)({rows.data(), drawn}));
+  }
+
   metal::CommandTicket forwardBatch(std::span<const LaneSubmit> batch, metal::CommandCompletion completion,
                                     Phase phase) {
     if (batch.empty() || batch.size() > numLanes) throw std::invalid_argument("invalid NemoChonk batch size");
@@ -2439,6 +2531,17 @@ struct NemoChonk::Impl final {
       if (std::ranges::any_of(usedPages, [&](uint32_t p) { return p >= poolPages; }))
         throw std::invalid_argument("invalid NemoChonk cache page");
       totalRows += rows;
+    }
+
+    // A draft run ahead leaves its tokens on the host: the pass below then
+    // holds the kept rows alone, as external proposals do.
+    LaneSubmit kept;
+    bool drafted = false;
+    if (hasExternalDraft && phase == Phase::Decode && batch.size() == 1 && batch[0].proposals && batch[0].options.keepRows) {
+      kept = batch[0];
+      kept.proposals = draftAhead(kept);
+      batch = {&kept, 1};
+      drafted = true;
     }
 
     // Reject the whole batch before writing IDs or leaving any lane pending.
@@ -2478,70 +2581,14 @@ struct NemoChonk::Impl final {
     std::vector<size_t> predOrder;
     predOrder.reserve(batch.size());
     for (size_t b = 0; b < batch.size(); ++b)
-      if (batch[b].proposals > 0) predOrder.push_back(b);
+      if (batch[b].proposals > 0 && !drafted) predOrder.push_back(b);
+    if (drafted)
+      std::memcpy(targetIdPtr + 1, static_cast<const uint32_t *>(dflashSelector.treeTokens.contents()) + 1,
+                  uint64_t{kept.proposals} * 4u);
     if (!predOrder.empty() && hasExternalDraft) {
-      const uint32_t P = static_cast<uint32_t>(predOrder.size());
-      const uint32_t qRows = dflashLayout.queryRows;
-      auto *inTokPtr = static_cast<uint32_t *>(dflashInputTokens.contents());
-      auto *posPtr = static_cast<uint32_t *>(dflashDraftPositions.contents());
-      auto *verifyMetaPtr = static_cast<uint32_t *>(packVerifyMeta.contents());
-      std::array<uint32_t, maximumLanes> cacheLengths{};
-      std::array<ops::DraftTreeLane, maximumLanes> trees{};
-      for (uint32_t p = 0; p < P; ++p) {
-        const auto &item = batch[predOrder[p]];
-        auto &L = lanes[item.lane];
-        L.predSlot = p;
-        const uint32_t anchor = item.tokens[0];
-        inTokPtr[p * qRows] = anchor;
-        for (uint32_t r = 1; r < qRows; ++r)
-          inTokPtr[p * qRows + r] = dflashMaskToken;
-        for (uint32_t r = 0; r < qRows; ++r)
-          posPtr[p * SPLASH_TARGET_VERIFY_ROWS + r] = L.used + r;
-        for (uint32_t r = qRows; r < SPLASH_TARGET_VERIFY_ROWS; ++r)
-          posPtr[p * SPLASH_TARGET_VERIFY_ROWS + r] = L.used;
-        cacheLengths[p] = L.used;
-        trees[p] = {.anchor = anchor,
-                    .depth = item.proposals,
-                    .chain = 0,
-                    .children = 1,
-                    .calibration = {},
-                    .temperature = item.options.invTemperature > 0.0f ? (1.0f / item.options.invTemperature) : 0.0f,
-                    .noise = item.options.seed};
-        verifyMetaPtr[p * 4 + 0] = L.batchRowOffset;
-        verifyMetaPtr[p * 4 + 1] = item.proposals;
-        verifyMetaPtr[p * 4 + 2] = SPLASH_TARGET_VERIFY_ROWS;
-        verifyMetaPtr[p * 4 + 3] = 0u;
-      }
-      std::vector<MetalBuffer> ringKeys(P), ringValues(P);
-      for (uint32_t layer = 0; layer < dflashLayout.layers; ++layer) {
-        for (uint32_t p = 0; p < P; ++p) {
-          const auto &L = lanes[batch[predOrder[p]].lane];
-          ringKeys[p] = L.draftRing->layers()[layer].keys;
-          ringValues[p] = L.draftRing->layers()[layer].values;
-        }
-        dflashDecode.rings[layer] = ops::laneTable({ringKeys, ringValues});
-      }
-      ops::RoPE::addTables(graph, {}, dflashDraftPositions, {}, dflashInvFreq, {}, {}, dflashDecode.ropeCos,
-                           dflashDecode.ropeSin,
-                           {.target_rows = 0, .draft_rows = P * SPLASH_TARGET_VERIFY_ROWS, .target_scale = 1.0f},
-                           numLanes * SPLASH_TARGET_VERIFY_ROWS);
-      if (weights.embedding.isQ8()) {
-        text.embedRowsQ8(graph, dflashInputTokens, weights.embedding, dflashDecode.hidden[0], P * qRows);
-      } else {
-        ops::Embedding::add(graph, dflashInputTokens,
-                            ops::EmbeddingWeights(vocabulary, WIDE_WIDTH, {weights.embedding.values, GGUF_FMT_BF16}),
-                            dflashDecode.hidden[0], P * qRows);
-      }
-      dflash->addMaskRows(graph, dflashDecode.hidden[0], P);
-      ops::DraftAttention::writeLengths(dflashLengths, {cacheLengths.data(), P},
-                                        dflashPlans->draftAttention(dflashLayout.attentionShape(), P));
-      dflash->addLayers(graph, dflashDecode, P, dflashLengths);
-      std::array<std::span<const uint32_t>, maximumLanes> emptyTokens{};
-      const DFlashDraftStep dStep =
-          dflash->step({cacheLengths.data(), P}, {emptyTokens.data(), P}, {trees.data(), P});
-      dflash->addHead(graph, dflashDecode, dStep);
-      dflash->addSelection(graph, dflashSelector, dStep);
-      text.packDFlashVerifyIds(graph, dflashSelector.treeTokens, dflashSelector.treeSizes, packVerifyMeta, targetIds, P);
+      encodeDraft(graph, batch, predOrder);
+      text.packDFlashVerifyIds(graph, dflashSelector.treeTokens, dflashSelector.treeSizes, packVerifyMeta, targetIds,
+                                static_cast<uint32_t>(predOrder.size()));
     } else if (!predOrder.empty()) {
       flushProxyUpdates(graph);
       std::ranges::stable_sort(predOrder, [&](size_t a, size_t c) { return batch[a].proposals > batch[c].proposals; });
