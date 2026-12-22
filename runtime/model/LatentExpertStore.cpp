@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -297,7 +298,7 @@ struct SlotClass final {
 };
 
 // Merges the layers' slot sizes into few classes, each as large as its largest
-// layer's, that waste at most 15% of a slot: every class must hold a whole
+// layer's, that waste at most 7% of a slot: every class must hold a whole
 // layer, so each one ties memory up. Sets each layer's class.
 std::vector<SlotClass> slotClasses(const std::vector<LayerLayout> &layouts, uint64_t padding,
                                    std::vector<uint32_t> &classOf) {
@@ -307,7 +308,7 @@ std::vector<SlotClass> slotClasses(const std::vector<LayerLayout> &layouts, uint
   std::vector<SlotClass> classes;
   std::vector<uint64_t> tops;
   for (uint64_t bytes : sizes)
-    if (tops.empty() || double(bytes) < 0.85 * double(tops.back())) {
+    if (tops.empty() || double(bytes) < 0.93 * double(tops.back())) {
       tops.push_back(bytes);
       classes.push_back({((bytes + 255u) & ~uint64_t{255}) + padding, 0u});
     }
@@ -817,6 +818,13 @@ struct LatentExpertStore::Impl final {
       }
     }
 
+    if (static const char *trace = std::getenv("NANO_LOG_ROUTES"); trace && !isPrefill) {
+      static std::FILE *out = std::fopen(trace, "wb");
+      const uint32_t head[2] = {layer, rows};
+      std::fwrite(head, 4, 2, out);
+      std::fwrite(routesBuf.contents(), 4, rows * LATENT_ROUTES, out);
+      std::fflush(out);
+    }
     ++loadSeq;
     const uint64_t thisLoad = loadSeq;
     Pool &here = pool(layer);

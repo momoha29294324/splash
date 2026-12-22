@@ -2746,6 +2746,8 @@ MetalBuffer MetalBackend::allocateBuffer(uint64_t bytes,
                                          BufferStorage storage,
                                          std::string_view label,
                                          BufferReach reach) {
+    if (static const bool trace = std::getenv("NANO_LOG_BUFFERS") != nullptr; trace && bytes >= (4u << 20))
+        std::fprintf(stderr, "TAMPON %8.1f Mo %.*s\n", double(bytes) / 1e6, int(label.size()), label.data());
     MetalBuffer buffer = reserveBuffer(bytes, storage, label, reach);
     restoreMemory(buffer);
     return buffer;
