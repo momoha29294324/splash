@@ -146,6 +146,8 @@ struct ResidentDecoder::Sequence final {
         maxCap = std::min(maxCap, budget->tokens - generated - 2);
       }
       if (!maxCap) return 0;
+      static const char *fixed = std::getenv("NANO_FIXED_DRAFT");
+      if (fixed) return std::min<uint32_t>(static_cast<uint32_t>(std::atoi(fixed)), maxCap);
       if (draftCooldown > 0) {
         --draftCooldown;
         if (draftCooldown > 0) return 0;
