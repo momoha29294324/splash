@@ -678,6 +678,19 @@ kernel void text_project_k(device const bfloat *x [[buffer(0)]], device const uc
                                    });
 }
 
+// fp32 logits of the rows gathered in `weight`, each written to its own token's
+// column of a wider table (DraftHead of model::NemoChonk).
+template <class F, uint Rows>
+kernel void text_project_k_tokens(device const bfloat *x [[buffer(0)]], device const uchar *weight [[buffer(1)]],
+                                  device const uint *tokens [[buffer(2)]], device float *y [[buffer(3)]],
+                                  constant TextSplit2Params &p [[buffer(4)]],
+                                  uint g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint Cols = Rows <= 4u ? 2u : 1u;
+  text_project_k_fn<F, Rows, Cols>(x, weight, p.inputs, p.out0, (g * 4u + sg) * Cols, lane,
+                                   [&](uint r, uint c, float v) { y[ulong(r) * p.out1 + tokens[c]] = v; });
+}
+
 // Rows 9 and more without a tile of their own (an output count that is not a
 // whole tile, or fp32 results), eight at a time.
 template <class F, class OutT>
@@ -758,7 +771,12 @@ kernel void text_project_k_tile(device bfloat *x [[buffer(0)]], device const uch
       text_project_k<F, R, bfloat, 1>;                                                                              \
   template [[host_name("text_project_" f "_add_r" #R)]] kernel decltype(text_project_k<F, R, bfloat, 2>)            \
       text_project_k<F, R, bfloat, 2>;
+#define TEXT_K_TOKENS(F, f, R)                                                                                      \
+  template [[host_name("text_project_" f "_tokens_r" #R)]] kernel decltype(text_project_k_tokens<F, R>)             \
+      text_project_k_tokens<F, R>;
 #define TEXT_K(F, f)                                                                                                \
+  TEXT_K_TOKENS(F, f, 1) TEXT_K_TOKENS(F, f, 2) TEXT_K_TOKENS(F, f, 3) TEXT_K_TOKENS(F, f, 4)                       \
+  TEXT_K_TOKENS(F, f, 5) TEXT_K_TOKENS(F, f, 6) TEXT_K_TOKENS(F, f, 7)                                              \
   TEXT_K_ROWS(F, f, 1) TEXT_K_ROWS(F, f, 2) TEXT_K_ROWS(F, f, 3) TEXT_K_ROWS(F, f, 4)                               \
   TEXT_K_ROWS(F, f, 5) TEXT_K_ROWS(F, f, 6) TEXT_K_ROWS(F, f, 7) TEXT_K_ROWS(F, f, 8)                               \
   template [[host_name("text_project_" f "_bf16")]] kernel decltype(text_project_k_any<F, bfloat>)                  \
@@ -773,6 +791,7 @@ kernel void text_project_k_tile(device bfloat *x [[buffer(0)]], device const uch
 TEXT_K(TrunkQ4K, "q4k")
 TEXT_K(TrunkQ5K, "q5k")
 #undef TEXT_K
+#undef TEXT_K_TOKENS
 #undef TEXT_K_ROWS
 
 // MPP 8x64x128 tile for rows 5..15 (438 GB/s, single weight pass per 8 rows).

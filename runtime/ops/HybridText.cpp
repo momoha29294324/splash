@@ -361,6 +361,19 @@ void HybridText::embed(CommandGraph &graph, const MetalBuffer &tokens, const Tex
             {WIDE_WIDTH / 256, rows, 1});
 }
 
+void HybridText::projectTokens(CommandGraph &graph, const TextMatrix &m, const MetalBuffer &tokens,
+                               const MetalBuffer &x, const MetalBuffer &out, uint32_t rows, uint32_t width) const {
+  if (!m.trunkFormat || !rows || rows > 7) throw std::invalid_argument("invalid token projection");
+  requireBytes(m.values, m.trunkRowBytes() * m.outputs, "token rows");
+  requireBytes(tokens, uint64_t{m.outputs} * 4, "token columns");
+  requireBytes(x, uint64_t{rows} * m.inputs * 2, "token projection input");
+  requireBytes(out, uint64_t{rows} * width * 4, "token logits");
+  const uint32_t columns = rows <= 4 ? 8u : 4u;
+  graph.add(std::string("text_project_") + m.trunkFormat + "_tokens_r" + std::to_string(rows),
+            {x, m.values, tokens, out}, TextSplit2Params{m.inputs, m.outputs, width, rows},
+            {(m.outputs + columns - 1u) / columns, 1, 1}, {128, 1, 1});
+}
+
 void HybridText::embedRowsAt(CommandGraph &graph, const MetalBuffer &ids, const MetalBuffer &table,
                              uint32_t rows) const {
   if (!rows || rows > capacity_) throw std::invalid_argument("invalid embedding rows");

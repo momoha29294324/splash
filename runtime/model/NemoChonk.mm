@@ -32,6 +32,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <thread>
@@ -1878,6 +1879,12 @@ struct NemoChonk::Impl final {
     }
   };
   std::unique_ptr<TokenRows> tokenRows;
+  // The head rows of the tokens a draft may propose (the draft directory's
+  // vocab-draft.bin, token ids in order), gathered so that a draft reads those
+  // alone. Every other token keeps the logit it starts with, which none draws:
+  // the target still gives every token its full chance.
+  ops::TextMatrix draftHead{};
+  MetalBuffer draftHeadTokens, draftLogits;
   MetalBuffer tokenTable, tokenOrder;
 
   std::unique_ptr<ops::Pixtral> encoder;
@@ -2132,8 +2139,25 @@ struct NemoChonk::Impl final {
                                              ops::LogitFinishValues{0.0f, vocabulary}, ops::StopTokens{});
       if (weights.output.trunkFormat)
         dflash->lentHead = [this](CommandGraph &graph, const MetalBuffer &in, const MetalBuffer &out, uint32_t rowCount) {
-          text.project(graph, weights.output, in, out, rowCount, true);
+          if (draftHeadTokens) text.projectTokens(graph, draftHead, draftHeadTokens, in, out, rowCount, vocabulary);
+          else text.project(graph, weights.output, in, out, rowCount, true);
         };
+      if (std::ifstream list(*draftDirectory / "vocab-draft.bin", std::ios::binary);
+          list && weights.output.trunkFormat && numLanes == 1 && !std::getenv("NANO_FULL_DRAFT_HEAD")) {
+        std::vector<uint32_t> tokens;
+        for (uint32_t t; list.read(reinterpret_cast<char *>(&t), 4);) tokens.push_back(t);
+        if (tokens.empty() || !std::ranges::is_sorted(tokens) || tokens.back() >= vocabulary)
+          throw WeightStoreError("invalid vocab-draft.bin");
+        draftHead = weights.output;
+        draftHead.outputs = static_cast<uint32_t>(tokens.size());
+        const uint64_t bytes = weights.output.trunkRowBytes();
+        draftHead.values = shared(backend, bytes * tokens.size(), "draft head rows");
+        draftHeadTokens = shared(backend, tokens.size() * 4u, "draft head tokens");
+        std::memcpy(draftHeadTokens.contents(), tokens.data(), tokens.size() * 4u);
+        for (size_t i = 0; i < tokens.size(); ++i)
+          std::memcpy(static_cast<uint8_t *>(draftHead.values.contents()) + i * bytes,
+                      static_cast<const uint8_t *>(weights.output.values.contents()) + tokens[i] * bytes, bytes);
+      }
       dflashStateTracker = std::make_shared<StateAllocationTracker>();
 
       const auto &dl = dflashLayout;
@@ -2288,8 +2312,12 @@ struct NemoChonk::Impl final {
     const uint32_t logitsRows = std::max(maxVerifyTotal, dflashHeadStorageRows);
     batchLogits = shared(backend, uint64_t{logitsRows} * vocabulary * 4, "batch output logits");
     if (hasExternalDraft) {
-      dflashDecode.logits = batchLogits;
-      dflashSelector.logits = batchLogits;
+      if (draftHeadTokens) {
+        draftLogits = shared(backend, uint64_t{logitsRows} * vocabulary * 4, "draft logits");
+        std::fill_n(static_cast<float *>(draftLogits.contents()), draftLogits.sizeBytes() / 4u, -1e4f);
+      }
+      dflashDecode.logits = draftHeadTokens ? draftLogits : batchLogits;
+      dflashSelector.logits = dflashDecode.logits;
     }
     if (hasPredictor) {
       constexpr uint64_t proxyCodeBytes = uint64_t{TEXT_PROXY_TILES} * TEXT_PROXY_GPS * TEXT_PROXY_TILE_ROWS * 16u;

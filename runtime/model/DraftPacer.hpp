@@ -11,6 +11,8 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <span>
 
 namespace splash::model {
@@ -30,8 +32,14 @@ public:
   // leaving a row out because of its draw would hand its chance to other
   // tokens, and the text would no longer follow the target's distribution.
   uint32_t keep(std::span<const NemoDraftRow> rows) {
-    double reach = 1.0;
+    double reach = 1.0, worth = 0.0;
     uint32_t kept = 0;
+    static const bool log = std::getenv("NANO_LOG_DRAFT") != nullptr;
+    if (log) {
+      std::copy_n(rows.begin(), std::min(rows.size(), seen_.size()), seen_.begin());
+      for (; kept < rows.size() && kept < last_.size(); ++kept) last_[kept] = bin(rows[kept]);
+      return kept;
+    }
     // Now and then a row is verified whatever its chance, so that a bin left
     // out is measured again.
     const uint32_t least = ++kept_ % 24u == 0u ? 1u : 0u;
@@ -39,7 +47,11 @@ public:
       last_[kept] = bin(rows[kept]);
       reach *= accept_[last_[kept]].rate();
       if (kept >= least && reach < rate() * rowMs()) break;
+      worth += reach - rate() * rowMs();
     }
+    // What the draft is expected to bring, which varies far less than what it
+    // brings.
+    gain_ += 0.03 * (worth - gain_);
     return kept;
   }
   // Whether to draft at all: after passes whose drafts did not pay for
@@ -51,13 +63,20 @@ public:
     return true;
   }
   void noteResult(uint32_t verified, uint32_t accepted, bool stopped) {
+    if (std::getenv("NANO_LOG_DRAFT"))
+      for (uint32_t j = 0; j < std::min(verified, accepted + (stopped ? 0u : 1u)); ++j)
+        std::fprintf(stderr, "DRAFT %u %.4f %.4f %d\n", j, double(seen_[j].top), double(seen_[j].probability), int(j < accepted));
     for (uint32_t j = 0; j < std::min(verified, accepted + (stopped ? 0u : 1u)); ++j) accept_[last_[j]].note(j < accepted);
-    gain_ += 0.05 * (double(accepted) - rate() * rowMs() * verified - gain_);
   }
   // The time from one decode step to the next, which verified `rows` drafted
   // tokens (`drafted`: after a draft) and brought `tokens`.
   void noteStep(double ms, bool drafted, uint32_t rows, uint32_t tokens) {
     if (ms <= 0.0 || ms > 4.0 * (base_ + 7.0 * rowMs())) return;
+    if (static const bool show = std::getenv("NANO_SHOW_PACER") != nullptr; show && ++shown_ % 150u == 0u) {
+      std::fprintf(stderr, "PACER ligne %.1f ms, avec brouillon %.1f, sans %.1f, %.4f tok/ms, gain %.2f, seuil %.2f :", slope_, base_, plain_, rate(), gain_, rate() * rowMs());
+      for (const auto &t : accept_) std::fprintf(stderr, " %.2f", t.rate());
+      std::fprintf(stderr, "\n");
+    }
     tokens_ = 0.98 * tokens_ + tokens;
     ms_ = 0.98 * ms_ + ms;
     if (!drafted && !rows) {
@@ -105,11 +124,12 @@ private:
   }
   std::array<Tally, kBins> accept_ = prior();
   std::array<uint32_t, 8> last_{};
+  std::array<NemoDraftRow, 8> seen_{};
   double slope_ = 12.0, base_ = 50.0, plain_ = 42.0;
   double tokens_ = 30.0, ms_ = 1200.0;
   double gain_ = 0.6;   // tokens a draft brought beyond its rows' time
   double n_ = 8.0, x_ = 12.0, y_ = 8.0 * 50.0 + 12.0 * 12.0, xx_ = 28.0, xy_ = 12.0 * 50.0 + 28.0 * 12.0;
-  uint32_t skipped_ = 0, kept_ = 0;
+  uint32_t skipped_ = 0, kept_ = 0, shown_ = 0;
 };
 
 } // namespace splash::model

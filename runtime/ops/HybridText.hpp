@@ -126,6 +126,10 @@ public:
   void embed(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const TextMatrix &table,
              uint32_t rows) const;
   // Rows ids[i] of a BF16 table of `capacity` rows and fewer, one a token.
+  // fp32 logits of the head rows in `m`, row i's in column tokens[i] of a table
+  // `width` wide; the other columns keep what they hold.
+  void projectTokens(metal::CommandGraph &graph, const TextMatrix &m, const metal::MetalBuffer &tokens,
+                     const metal::MetalBuffer &x, const metal::MetalBuffer &out, uint32_t rows, uint32_t width) const;
   void embedRowsAt(metal::CommandGraph &graph, const metal::MetalBuffer &ids, const metal::MetalBuffer &table,
                    uint32_t rows) const;
   void embedRowsQ8(metal::CommandGraph &graph, const metal::MetalBuffer &tokens, const TextMatrix &table,
