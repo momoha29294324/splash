@@ -1709,6 +1709,9 @@ bool NemoChonk::isResidentRoot(const std::filesystem::path &root) {
 }
 
 static std::atomic<uint64_t> trunkSavedBytes{0};
+// What a lane alone with an external draft saves more: the token table stays
+// in its file and a native head serves the draft too.
+static std::atomic<uint64_t> loneLaneSavedBytes{0};
 
 bool NemoChonk::trunkIsQ8(const std::filesystem::path &directory) {
   std::error_code error;
@@ -1724,11 +1727,12 @@ bool NemoChonk::trunkIsQ8(const std::filesystem::path &directory) {
       if (tensor.name != "token_embd.weight" && tensor.name.find("_exps.") == std::string::npos &&
           (tensor.type == kGgmlQ4K || tensor.type == kGgmlQ5K))
         saved += tensor.elements() / 32u * 34u - tensor.bytes;
-    // The token table stays in its file and a native head serves the draft too.
+    uint64_t alone = 0;
     if (const GgufTensor *head = headers.file().find("output.weight"); head && (head->type == kGgmlQ4K || head->type == kGgmlQ5K))
-      saved += head->bytes;
-    saved += uint64_t{vocabulary} * WIDE_WIDTH / 32u * 34u;
+      alone += head->bytes;
+    alone += uint64_t{vocabulary} * WIDE_WIDTH / 32u * 34u;
     trunkSavedBytes = saved;
+    loneLaneSavedBytes = alone;
     return true;
   } catch (...) {
     return false;
@@ -1775,7 +1779,7 @@ uint64_t NemoChonk::nonExpertBytes(uint32_t context, uint32_t lanes, bool quanti
                                    bool vision) {
   if (!lanes || lanes > maximumLanes)
     throw std::invalid_argument("invalid NemoChonk lane count");
-  const uint64_t base = (quantizeTrunk ? (6272ULL << 20) - trunkSavedBytes.load() : (11520ULL << 20)) +
+  const uint64_t base = (quantizeTrunk ? (6272ULL << 20) - trunkSavedBytes.load() - (externalDraft && lanes == 1 ? loneLaneSavedBytes.load() : 0u) : (11520ULL << 20)) +
                         (vision ? (1408ULL << 20) : 0ULL);
   const uint64_t scoresBytes = uint64_t{64} * context * 4;
   // HybridText falls back to a standalone scores_ allocation when scores_ cannot
@@ -1820,7 +1824,7 @@ struct NemoChonk::Impl final {
   ops::HybridText text;
   static constexpr uint32_t verifyRows = 1 + maxExternalProposals;
   // The draft samples at this part of the request's temperature.
-  float draftSharpness = std::getenv("NANO_DRAFT_TEMP") ? float(std::atof(std::getenv("NANO_DRAFT_TEMP"))) : 1.0f;
+  float draftSharpness = std::getenv("NANO_DRAFT_TEMP") ? std::max(0.05f, float(std::atof(std::getenv("NANO_DRAFT_TEMP")))) : 1.0f;
 
   struct ImageRow {
     uint32_t offset, count;
@@ -2292,9 +2296,11 @@ struct NemoChonk::Impl final {
     batchReadout = shared(backend, uint64_t{paddedRows} * rowBytes, "batch target readouts");
     targetIds = shared(backend, uint64_t{rows} * 4, "batch token IDs");
     if (tokenRows) {
-      tokenTable = shared(backend, uint64_t{rows} * rowBytes, "batch token rows");
-      tokenOrder = shared(backend, uint64_t{rows} * 4, "batch token order");
-      for (uint32_t i = 0; i < rows; ++i) static_cast<uint32_t *>(tokenOrder.contents())[i] = i;
+      // The draft reads its query rows through it too, more than a small chunk's.
+      const uint32_t tableRows = std::max(rows, numLanes * SPLASH_TARGET_VERIFY_ROWS);
+      tokenTable = shared(backend, uint64_t{tableRows} * rowBytes, "batch token rows");
+      tokenOrder = shared(backend, uint64_t{tableRows} * 4, "batch token order");
+      for (uint32_t i = 0; i < tableRows; ++i) static_cast<uint32_t *>(tokenOrder.contents())[i] = i;
     }
     anchorIds = shared(backend, uint64_t{numLanes} * 4, "anchor token IDs");
     draftIds = shared(backend, uint64_t{1 + predictionDepth} * numLanes * 4, "draft token IDs");

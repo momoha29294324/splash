@@ -68,6 +68,25 @@ public:
         std::fprintf(stderr, "DRAFT %u %.4f %.4f %d\n", j, double(seen_[j].top), double(seen_[j].probability), int(j < accepted));
     for (uint32_t j = 0; j < std::min(verified, accepted + (stopped ? 0u : 1u)); ++j) accept_[last_[j]].note(j < accepted);
   }
+  // Rows to verify of a copy of the text's own tokens after a match of
+  // `length` of them, at most `fit`; 0 where the draft should bring more. The
+  // match lies in the past text, so choosing on it biases nothing.
+  uint32_t copies(uint32_t length, uint32_t fit) {
+    const auto &rates = copied_[lengthBin(length)];
+    double reach = 1.0, worth = 0.0;
+    uint32_t kept = 0;
+    for (; kept < fit; ++kept) {
+      reach *= rates[depthBin(kept)].rate();
+      if (reach < rate() * rowMs()) break;
+      worth += reach - rate() * rowMs();
+    }
+    if (kept && worth > std::max(0.0, gain_ - rate() * draftMs())) return kept;
+    return ++refused_ % 16u == 0u ? std::min(fit, 2u) : 0u;
+  }
+  void noteCopy(uint32_t length, uint32_t verified, uint32_t accepted, bool stopped) {
+    auto &rates = copied_[lengthBin(length)];
+    for (uint32_t j = 0; j < std::min(verified, accepted + (stopped ? 0u : 1u)); ++j) rates[depthBin(j)].note(j < accepted);
+  }
   // The time from one decode step to the next, which verified `rows` drafted
   // tokens (`drafted`: after a draft) and brought `tokens`.
   void noteStep(double ms, bool drafted, uint32_t rows, uint32_t tokens) {
@@ -122,14 +141,26 @@ private:
     }
     return t;
   }
+  // Copies by the length of their match, then by depth.
+  static constexpr uint32_t kLengths = 5, kDepths = 3;
+  static uint32_t lengthBin(uint32_t n) { return n < 8u ? 0u : n < 12u ? 1u : n < 20u ? 2u : n < 40u ? 3u : 4u; }
+  static uint32_t depthBin(uint32_t d) { return d == 0u ? 0u : d < 3u ? 1u : 2u; }
+  static std::array<std::array<Tally, kDepths>, kLengths> priorCopies() {
+    constexpr double at[kLengths] = {0.55, 0.65, 0.75, 0.85, 0.93};
+    std::array<std::array<Tally, kDepths>, kLengths> t{};
+    for (uint32_t l = 0; l < kLengths; ++l)
+      for (auto &tally : t[l]) tally = {6.0 * at[l], 6.0};
+    return t;
+  }
   std::array<Tally, kBins> accept_ = prior();
+  std::array<std::array<Tally, kDepths>, kLengths> copied_ = priorCopies();
   std::array<uint32_t, 8> last_{};
   std::array<NemoDraftRow, 8> seen_{};
   double slope_ = 12.0, base_ = 50.0, plain_ = 42.0;
   double tokens_ = 30.0, ms_ = 1200.0;
   double gain_ = 0.6;   // tokens a draft brought beyond its rows' time
   double n_ = 8.0, x_ = 12.0, y_ = 8.0 * 50.0 + 12.0 * 12.0, xx_ = 28.0, xy_ = 12.0 * 50.0 + 28.0 * 12.0;
-  uint32_t skipped_ = 0, kept_ = 0, shown_ = 0;
+  uint32_t skipped_ = 0, kept_ = 0, shown_ = 0, refused_ = 0;
 };
 
 } // namespace splash::model

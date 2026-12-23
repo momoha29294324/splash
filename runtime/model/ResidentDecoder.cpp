@@ -765,6 +765,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     bool isLookup;
     bool isDFlash;
     std::array<uint32_t, NemoChonk::maxExternalProposals> lookupTokens;
+    uint32_t copyLength; // The match of a copy the pacer chose.
   };
   std::vector<ContinuingLane> continuing;
   continuing.reserve(items.size());
@@ -828,7 +829,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         (externalDraft || model_.hasPredictor())
             ? std::min(s.targetProposals(activeLanes, externalDraft, model_.streamsExperts(), pacer), room)
             : 0u;
-    uint32_t extCount = 0;
+    uint32_t extCount = 0, copyLength = 0;
     std::array<uint32_t, NemoChonk::maxExternalProposals> lookupToks{};
     std::span<const uint32_t> submitTokens = result.outputTokens;
     const bool lookupArgmax = s.usesGpuVerifyArgmax(NemoChonk::maxExternalProposals + 1);
@@ -843,7 +844,12 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         if (t == kEnd || s.stopsThinking(t) || !s.tokenAllowed(t)) break;
         valid.push_back(t);
       }
-      if (valid.size() >= 2) {
+      static const bool paces = !std::getenv("NANO_NO_COPY_PACER");
+      if (pacer && paces && valid.size() >= 2) {
+        copyLength = s.lookup.match().length;
+        valid.resize(pacer->copies(copyLength, static_cast<uint32_t>(valid.size())));
+      }
+      if (valid.size() >= (pacer && paces ? 1u : 2u)) {
         extCount = static_cast<uint32_t>(valid.size());
         count = 0;
         lookupBuffers.emplace_back();
@@ -890,7 +896,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     }
     batch.push_back({c.lane, submitTokens, true, item.pageTable, count, draftOptions, extCount});
     active.push_back({c.itemIndex, c.requestId, c.lane, totalProps, gpuArgmax, gpuFilter, sampledMtp,
-                      draftOptions.allowMask, extCount > 0, externalDraft && count > 0, lookupToks});
+                      draftOptions.allowMask, extCount > 0, externalDraft && count > 0, lookupToks, copyLength});
   }
   if (!batch.empty()) {
     step->command = model_.submitBatch(batch, std::move(completion), NemoChonk::Phase::Decode);
@@ -1005,6 +1011,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         }
         if (paced_ && paced_->request == e.requestId) {
           paced_->tokens = r.acceptedDraftTokens + 1;
+          if (e.isLookup && e.copyLength)
+            pacers_[s.sampling.temperature > 0 ? 0 : 1].noteCopy(e.copyLength, verifyLimit, r.acceptedDraftTokens, r.finished);
           if (e.isDFlash && paced_->drafted)
             pacers_[s.sampling.temperature > 0 ? 0 : 1].noteResult(verifyLimit, r.acceptedDraftTokens, r.finished);
         }
