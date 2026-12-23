@@ -3,6 +3,7 @@
 #include "model/DFlashDraft.hpp"
 #include "model/GgufPreparation.hpp"
 
+#include <cstdlib>
 #include <initializer_list>
 #include <string>
 #include <utility>
@@ -32,19 +33,30 @@ public:
   }
 
   // A projection of `columns` inputs: its parts' rows in order, af4g64 planes.
-  void projection(std::initializer_list<std::pair<std::string, uint64_t>> parts, uint64_t columns) {
-    const QuantFormat &format = kQuantFormats[GGUF_FMT_AF4G64];
+  void projection(std::initializer_list<std::pair<std::string, uint64_t>> parts, uint64_t columns,
+                  uint32_t planes = layerPlanes()) {
+    const QuantFormat &format = kQuantFormats[planes];
     std::vector<gguf::TensorRows> sources;
     uint64_t rows = 0;
     for (const auto &[name, count] : parts) {
       const SourceTensor &tensor = require(name + ".weight", {count, columns});
+      if (planes == GGUF_FMT_BF16) {
+        sources.push_back({name, format.ggml_type, tensor.offset, count, columns * 2u, {}, tensor.file});
+        rows += count;
+        continue;
+      }
       sources.push_back({name, format.ggml_type, 0, count, ggufRowBytes(format, columns), {}, tensor.file,
                          {.bfloat16 = &tensor}});
       rows += count;
     }
-    gguf::Repack repack = image_.planes(GGUF_FMT_AF4G64, rows, columns, parts.begin()->first);
+    gguf::Repack repack = image_.planes(planes, rows, columns, parts.begin()->first);
     repack.sources = std::move(sources);
     image_.repack(std::move(repack));
+  }
+
+  static uint32_t layerPlanes() {
+    static const char *layers = std::getenv("NANO_DRAFT_LAYERS");
+    return layers ? uint32_t(std::atoi(layers)) : GGUF_FMT_AF4G64;
   }
 
   [[nodiscard]] gguf::Image finish() { return image_.finish(); }
@@ -97,7 +109,8 @@ gguf::Image modelImage(const SafetensorsCheckpoint &checkpoint, const DFlashDraf
   Builder b(checkpoint, "model.bin", layout.layers, 1);
   const std::string selector = "candidate_selector.";
   const uint64_t hidden = layout.hiddenSize;
-  b.projection({{"fc", hidden}}, layout.targetHiddenSize());
+  static const char *context = std::getenv("NANO_DRAFT_FC");
+  b.projection({{"fc", hidden}}, layout.targetHiddenSize(), context ? uint32_t(std::atoi(context)) : GGUF_FMT_AF4G64);
   b.stored("hidden_norm.weight", {hidden});
   b.stored("norm.weight", {hidden});
   b.projection({{selector + "hidden_projection", layout.selectorRank}}, hidden);

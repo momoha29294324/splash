@@ -3266,6 +3266,18 @@ std::optional<NemoFilteredLogits> NemoChonk::verifiedFiltered(uint32_t index, ui
                             {cands, std::min<uint32_t>(s.count, TEXT_MAX_CANDIDATES)}};
 }
 
+// The kept rows a draft reads, as (position, bf16 row) records (NANO_DUMP_TAPS=file).
+static void dumpTaps(const uint8_t *rows, uint32_t position, uint32_t count, uint64_t rowBytes) {
+  static std::FILE *file = std::getenv("NANO_DUMP_TAPS") ? std::fopen(std::getenv("NANO_DUMP_TAPS"), "wb") : nullptr;
+  if (!file) return;
+  for (uint32_t r = 0; r < count; ++r) {
+    const uint32_t at = position + r;
+    std::fwrite(&at, 4, 1, file);
+    std::fwrite(rows + uint64_t{r} * rowBytes, 1, rowBytes, file);
+  }
+  std::fflush(file);
+}
+
 void NemoChonk::commit(uint32_t acceptedProposals, uint32_t laneIndex, bool copyLogits) {
   auto &L = impl_->laneAt(laneIndex);
   if (!L.pending || acceptedProposals > L.pending) throw std::invalid_argument("invalid verified prefix");
@@ -3275,6 +3287,9 @@ void NemoChonk::commit(uint32_t acceptedProposals, uint32_t laneIndex, bool copy
                            uint64_t{L.batchRowOffset + acceptedProposals} * Impl::rowBytes;
   auto *dstReadout = static_cast<uint8_t *>(impl_->prevReadouts.contents()) + uint64_t{laneIndex} * Impl::rowBytes;
   std::memcpy(dstReadout, srcReadout, Impl::rowBytes);
+  if (impl_->hasExternalDraft)
+    dumpTaps(static_cast<const uint8_t *>(impl_->capturedHiddenBuf.contents()) + uint64_t{L.batchRowOffset} * Impl::tapRowBytes,
+             L.lastStartPos, acceptedProposals + 1, Impl::tapRowBytes);
   if (impl_->hasExternalDraft && L.pendingDraftCommit) {
     const uint32_t count = acceptedProposals + 1;
     const auto *srcTap = static_cast<const uint8_t *>(impl_->capturedHiddenBuf.contents()) +
@@ -3304,6 +3319,9 @@ void NemoChonk::finishStep(uint32_t laneIndex, bool copyLogits) {
                            uint64_t{L.batchRowOffset + L.batchRows - 1} * Impl::rowBytes;
   auto *dstReadout = static_cast<uint8_t *>(impl_->prevReadouts.contents()) + uint64_t{laneIndex} * Impl::rowBytes;
   std::memcpy(dstReadout, srcReadout, Impl::rowBytes);
+  if (impl_->hasExternalDraft)
+    dumpTaps(static_cast<const uint8_t *>(impl_->capturedHiddenBuf.contents()) + uint64_t{L.batchRowOffset} * Impl::tapRowBytes,
+             L.lastStartPos, L.batchRows, Impl::tapRowBytes);
   if (impl_->hasExternalDraft && L.pendingDraftCommit) {
     const uint32_t count = std::min(L.batchRows, Impl::verifyRows);
     const uint32_t srcRow = L.batchRowOffset + (L.batchRows - count);
