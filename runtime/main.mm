@@ -400,7 +400,6 @@ int serveResident(engine::RuntimeBootstrapConfig config, engine::FdTransport &tr
   for (model::ElasticPool *elastic : target->pools()) governor.ledger().addPool(*elastic);
   KvPool pool(*target, target->pageCount());
   Cache cache(pool, nullptr, {});
-  core.prefillCheckpointTokens = 0;
   core.vocabularySize = ResidentModel::vocabulary;
   core.weights = WeightResidencyConfig{&target->weightMemory(), admit, resources.idleReleaseSeconds * 1000};
   connectToGovernor(core, governor);

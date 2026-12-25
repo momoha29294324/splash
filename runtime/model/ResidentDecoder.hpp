@@ -46,6 +46,7 @@ public:
   std::shared_ptr<StateReservation> reserveState(uint64_t id, uint32_t tokens,
                                                  metal::AllocationFailure &refusal) override;
   std::shared_ptr<const CompositeState> snapshot(uint64_t id) override;
+  [[nodiscard]] bool capsStates() const noexcept override { return true; }
   uint64_t releaseIdleBuffer(bool) noexcept override { return 0; }
   [[nodiscard]] std::span<ElasticPool *const> pools() noexcept override { return model_.pools(); }
   [[nodiscard]] std::optional<ExpertStoreStats> expertStoreStats() const { return model_.expertStoreStats(); }
