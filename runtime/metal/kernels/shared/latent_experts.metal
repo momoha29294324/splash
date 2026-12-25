@@ -461,9 +461,9 @@ kernel void text_unpack_q8(device const char4 *codes [[buffer(0)]], device const
 
 // Q8_0 prefill MPP tile (M in {16, 64}, N=64, K=64, 4 SGs):
 // 8 KiB single-buffered BF16 weight stage + software-pipelined prefetch.
-template<ushort M, ushort N, ushort SGs, uint Ep = 0u>
+template<ushort M, ushort N, ushort SGs, uint Ep = 0u, class OutT>
 inline void text_project_q8_tile_impl(device bfloat *x, device const uchar *codes, device const bfloat *scales,
-                                      device bfloat *y, constant TextProjectionParams &p,
+                                      device OutT *y, constant TextProjectionParams &p,
                                       threadgroup bfloat *w_stage, uint2 g, uint tid) {
   const uint c0 = g.x * uint(N);
   const uint r0 = g.y * M;
@@ -517,7 +517,7 @@ inline void text_project_q8_tile_impl(device bfloat *x, device const uchar *code
     if (!acc.is_valid_element(i)) continue;
     const auto idx = acc.get_multidimensional_index(i);
     const uint row = r0 + uint(idx[1]);
-    if (row < p.rows) text_store_ep<bfloat, Ep>(y + ulong(row) * p.outputs + c0 + uint(idx[0]), acc[i]);
+    if (row < p.rows) text_store_ep<OutT, Ep>(y + ulong(row) * p.outputs + c0 + uint(idx[0]), acc[i]);
   }
 }
 
@@ -533,6 +533,16 @@ kernel void text_project_q8_m64(device bfloat *x [[buffer(0)]], device const uch
                                 device const bfloat *scales [[buffer(2)]], device bfloat *y [[buffer(3)]],
                                 constant TextProjectionParams &p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
                                 uint tid [[thread_index_in_threadgroup]]) {
+  alignas(16) threadgroup bfloat w_stage[64 * 64]; // 8 KiB
+  text_project_q8_tile_impl<64, 64, 4, 0>(x, codes, scales, y, p, w_stage, g, tid);
+}
+
+// The router's logits of a prompt chunk.
+kernel void text_project_q8_f32_m64(device bfloat *x [[buffer(0)]], device const uchar *codes [[buffer(1)]],
+                                    device const bfloat *scales [[buffer(2)]], device float *y [[buffer(3)]],
+                                    constant TextProjectionParams &p [[buffer(4)]],
+                                    uint2 g [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
   alignas(16) threadgroup bfloat w_stage[64 * 64]; // 8 KiB
   text_project_q8_tile_impl<64, 64, 4, 0>(x, codes, scales, y, p, w_stage, g, tid);
 }
@@ -628,7 +638,8 @@ template <class F> inline void trunk_group(device const uchar *row, uint j, thre
 }
 
 // `Cols` output columns a simdgroup over `Rows` inputs, each weight group and
-// each input loaded once.
+// each input loaded once. A group's weights are scaled eight at a time beside
+// the rows that use them: 32 of them held as floats over every row spill.
 template <class F, uint Rows, uint Cols, class Store>
 inline void text_project_k_fn(device const bfloat *x, device const uchar *weight, uint inputs, uint outputs,
                               uint col0, uint lane, Store store) {
@@ -642,18 +653,33 @@ inline void text_project_k_fn(device const bfloat *x, device const uchar *weight
 #pragma unroll
     for (uint r = 0; r < Rows; ++r) sum[c][r] = 0.0f;
   for (uint j = lane; j < groups; j += 32u) {
-    float4 w[Cols][8];
+    uint4 lo[Cols], hi[Cols];
+    float scale[Cols], least[Cols];
 #pragma unroll
-    for (uint c = 0; c < Cols; ++c) trunk_group<F>(weight + ulong(min(col0 + c, outputs - 1u)) * stride, j, w[c]);
+    for (uint c = 0; c < Cols; ++c) {
+      device const uint4 *b = reinterpret_cast<device const uint4 *>(
+          weight + ulong(min(col0 + c, outputs - 1u)) * stride + (j >> 3) * F::Bytes);
+      const QuantCoef k = quant_k4_coef(b[0], ushort(j & 7u));
+      scale[c] = k.s.x;
+      least[c] = k.m.x;
+      F::codes(b, j & 7u, lo[c], hi[c]);
+    }
 #pragma unroll
-    for (uint r = 0; r < Rows; ++r) {
-      device const uint4 *xr = xq + (ulong(r) * groups + j) * 4u;
+    for (uint q = 0; q < 4u; ++q) {
+      float4 wa[Cols], wb[Cols];
 #pragma unroll
-      for (uint q = 0; q < 4u; ++q) {
-        const uint4 bits = xr[q];
+      for (uint c = 0; c < Cols; ++c) {
+        const uint4 codes = q < 2u ? lo[c] : hi[c];
+        const uint at = 2u * (q & 1u);
+        wa[c] = fma(float4(as_type<uchar4>(codes[at])), scale[c], least[c]);
+        wb[c] = fma(float4(as_type<uchar4>(codes[at + 1u])), scale[c], least[c]);
+      }
+#pragma unroll
+      for (uint r = 0; r < Rows; ++r) {
+        const uint4 bits = xq[(ulong(r) * groups + j) * 4u + q];
         const float4 xa = float4(as_type<bfloat4>(bits.xy)), xb = float4(as_type<bfloat4>(bits.zw));
 #pragma unroll
-        for (uint c = 0; c < Cols; ++c) sum[c][r] += dot(xa, w[c][2u * q]) + dot(xb, w[c][2u * q + 1u]);
+        for (uint c = 0; c < Cols; ++c) sum[c][r] += dot(xa, wa[c]) + dot(xb, wb[c]);
       }
     }
   }
@@ -671,8 +697,7 @@ kernel void text_project_k(device const bfloat *x [[buffer(0)]], device const uc
                            device OutT *y [[buffer(2)]], constant TextProjectionParams &p [[buffer(3)]],
                            uint g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint Cols = Rows <= 4u ? 2u : 1u;
-  text_project_k_fn<F, Rows, Cols>(x, weight, p.inputs, p.outputs, (g * 4u + sg) * Cols, lane,
+  text_project_k_fn<F, Rows, 2>(x, weight, p.inputs, p.outputs, (g * 4u + sg) * 2u, lane,
                                    [&](uint r, uint c, float v) {
                                      text_store_ep<OutT, Ep>(y + ulong(r) * p.outputs + c, v);
                                    });
@@ -2862,6 +2887,7 @@ kernel void latent_grid_batch(device bfloat *x [[buffer(0)]], device const uint 
 #define LATENT_GRID(F, f) LATENT_GRID_ONE(F, f, true, "expand") LATENT_GRID_ONE(F, f, false, "contract")
 LATENT_GRID(LatentIQ2XXS, "iq2xxs")
 LATENT_GRID(LatentIQ2XS, "iq2xs")
+LATENT_GRID(LatentIQ2S, "iq2s")
 LATENT_GRID(LatentIQ3XXS, "iq3xxs")
 LATENT_GRID(LatentIQ1S, "iq1s")
 LATENT_GRID(LatentIQ1M, "iq1m")

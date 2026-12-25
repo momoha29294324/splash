@@ -1208,7 +1208,7 @@ void unpackGgmlMxfp4Matrix(const uint8_t *src, uint8_t *dstCodes, uint8_t *dstSc
 }
 
 bool latentGridFormat(uint32_t format) noexcept {
-  return format == GGUF_FMT_IQ2XXS || format == GGUF_FMT_IQ2XS || format == GGUF_FMT_IQ3XXS ||
+  return format == GGUF_FMT_IQ2XXS || format == GGUF_FMT_IQ2XS || format == GGUF_FMT_IQ2S || format == GGUF_FMT_IQ3XXS ||
          format == GGUF_FMT_IQ1S || format == GGUF_FMT_IQ1M;
 }
 
@@ -1229,6 +1229,19 @@ void unpackLatentBlocks(uint32_t format, const uint8_t *src, uint8_t *slot, cons
   const uint64_t n0 = 8u * f.plane0_bytes, n1 = 8u * f.plane1_bytes, nm = f.meta_bytes;
   const uint64_t meta = format == GGUF_FMT_IQ1M ? n0 + n1 : 0u, planes = format == GGUF_FMT_IQ1M ? 0u : nm;
   uint8_t *p0 = slot + at.plane0 + first * n0, *p1 = slot + at.plane1 + first * n1, *m = slot + at.meta + first * nm;
+  // IQ2_S: d, the 32 low index bytes, the 32 sign bytes, the 8 high index bytes and the 8 scales bytes, by group.
+  if (format == GGUF_FMT_IQ2S) {
+    for (uint64_t b = 0; b < count; ++b, src += f.block_bytes, p0 += n0, p1 += n1, m += nm) {
+      for (uint32_t j = 0; j < 8u; ++j) {
+        std::memcpy(p0 + 8u * j, src + 2u + 4u * j, 4u);
+        std::memcpy(p0 + 8u * j + 4u, src + 34u + 4u * j, 4u);
+        p1[2u * j] = src[66u + j];
+        p1[2u * j + 1u] = src[74u + j];
+      }
+      std::memcpy(m, src, nm);
+    }
+    return;
+  }
   for (uint64_t b = 0; b < count; ++b, src += f.block_bytes, p0 += n0, p1 += n1, m += nm) {
     std::memcpy(p0, src + planes, n0);
     if (n1) std::memcpy(p1, src + planes + n0, n1);

@@ -1359,7 +1359,8 @@ private:
 
   // The streamed kernels' format of routed experts of a GGUF type.
   static uint32_t expertFormat(const GgufTensor &t) {
-    for (uint32_t format : {GGUF_FMT_MXFP4, GGUF_FMT_IQ2XXS, GGUF_FMT_IQ2XS, GGUF_FMT_IQ3XXS, GGUF_FMT_IQ1S, GGUF_FMT_IQ1M})
+    for (uint32_t format : {GGUF_FMT_MXFP4, GGUF_FMT_IQ2XXS, GGUF_FMT_IQ2XS, GGUF_FMT_IQ2S, GGUF_FMT_IQ3XXS, GGUF_FMT_IQ1S,
+                            GGUF_FMT_IQ1M})
       if (kQuantFormats[format].ggml_type == t.type) return format;
     throw WeightStoreError("unsupported GGUF type " + ggmlTypeName(t.type) + " for streamed experts " + t.name);
   }
