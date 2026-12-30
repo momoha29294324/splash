@@ -157,6 +157,39 @@ uint32_t SlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {
   return slot;
 }
 
+void SlotRecycler::claimSlot(uint32_t slot, uint64_t key, uint64_t load, bool chunk) {
+  if (list_[slot] == Free || pinned(slot, load)) throw std::logic_error("a slot recycler gives up a slot in use");
+  evict(slot, false);
+  lastLoad_[slot] = load;
+  scan_[slot] = chunk;
+  slotOf_.insert(key, slot);
+  append(slot, Recent);
+}
+
+uint32_t SlotRecycler::reserveFree() {
+  const uint32_t slot = free_.back();
+  free_.pop_back();
+  return slot;
+}
+
+void SlotRecycler::reserve(uint32_t slot, uint64_t load) {
+  if (list_[slot] == Free || pinned(slot, load)) throw std::logic_error("a slot recycler gives up a slot in use");
+  evict(slot, false);
+}
+
+void SlotRecycler::unreserve(uint32_t slot) { free_.push_back(slot); }
+
+void SlotRecycler::exchange(uint32_t from, uint32_t to) {
+  links_.replace(slots(List(list_[from])), from, to);
+  list_[to] = list_[from];
+  list_[from] = Free;
+  lastLoad_[to] = lastLoad_[from];
+  lastLoad_[from] = 0;
+  scan_[to] = scan_[from];
+  scan_[from] = 0;
+  slotOf_.replace(from, to);
+}
+
 void SlotRecycler::free(uint32_t slot) {
   if (list_[slot] != Free) {
     unlink(slot);

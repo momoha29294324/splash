@@ -179,7 +179,7 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
                                  : "moe_expert_gguf_m" + std::to_string(plan.tileRows());
   const std::string slices(compiledRouting(shape).slicesSuffix);
   const auto [gateUpGrid, downGrid, planes] = passTiles(scratch, weights, range);
-  const uint32_t floorSlots = weights.chunks.floorSlots(), chunkSlots = weights.chunks.chunkSlots();
+  const uint32_t floorSlots = weights.chunks.floorSlots(), chunkSlots = weights.chunks.chunkSlotsWord();
   const uint32_t hidden = shape.hiddenSize;
   const uint32_t intermediate = shape.expertIntermediateSize;
   // A block without a shared expert still binds buffers for its planes: the slot table stands in.
@@ -385,7 +385,7 @@ void addTrellisExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, co
   const MoeScratch &scratch = buffers.scratch;
   const auto [gateUpGrid, downGrid, planes] = passTiles(scratch, weights, range);
   const uint32_t tiles = plan.maximumTiles(), tileRows = plan.tileRows();
-  const uint32_t floorSlots = weights.chunks.floorSlots(), chunkSlots = weights.chunks.chunkSlots();
+  const uint32_t floorSlots = weights.chunks.floorSlots(), chunkSlots = weights.chunks.chunkSlotsWord();
   const uint64_t rows = trellisGroupedRows(shape, plan.rows(), tileRows);
   const auto sumsOffset = [&](uint32_t k) { return static_cast<uint32_t>((rows * k * 2 + 15) / 16 * 16); };
   const auto rotate = [&](const metal::MetalBuffer &input, const BlockExpertProjection &p, uint32_t projection,
@@ -620,7 +620,7 @@ void MoE::addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &st
   }
   MoeExpertLoadParams load = params;
   load.floor_slots = chunks.floorSlots();
-  load.chunk_slots = chunks.chunkSlots();
+  load.chunk_slots = chunks.chunkSlotsWord();
   graph.add(trellis ? "moe_trellis_load" : "moe_expert_load", {staging, slots, sources}, load,
             {expertLoadGroups(params), jobs, 3 - params.first_projection}, grid,
             {MOE_EXPERT_LOAD_THREADS, 1, 1});
@@ -629,7 +629,11 @@ void MoE::addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &st
 
 ExpertChunks ExpertChunks::of(std::vector<metal::MetalBuffer> planes, uint32_t floorSlots, uint32_t chunkSlots,
                               uint32_t slots, const QuantizedSegment &gate, const QuantizedSegment &up,
-                              const QuantizedSegment &down, uint32_t guests) {
+                              const QuantizedSegment &down, uint32_t guests, uint64_t recordBytes) {
+  if (chunkSlots >> MOE_EXPERT_RECORD_SHIFT) throw std::invalid_argument("a chunk of too many MoE expert slots");
+  if (recordBytes && (recordBytes % MOE_EXPERT_RECORD_BYTES || recordBytes > MOE_EXPERT_MOST_RECORD_BYTES || guests ||
+                      gate.isTrellis() || up.isTrellis() || down.isTrellis()))
+    throw std::invalid_argument("invalid MoE expert records");
   const uint64_t all = planes.size() / MOE_EXPERT_CHUNK_ADDRESSES,
                  guestChunks = guests && chunkSlots ? (uint64_t{guests} + chunkSlots - 1) / chunkSlots : 0;
   static_assert((MOE_EXPERT_MAX_CHUNKS + kMostGuestChunks) * MOE_EXPERT_CHUNK_ADDRESSES * sizeof(uint64_t) <=
@@ -689,8 +693,11 @@ ExpertChunks ExpertChunks::of(std::vector<metal::MetalBuffer> planes, uint32_t f
            {std::tuple{0u, groups, format.plane0_bytes, "plane0"},
             std::tuple{1u, groups, format.plane1_bytes, "plane1"}, std::tuple{2u, units, format.meta_bytes, "meta"}}) {
         const metal::MetalBuffer &view = planes[chunk * MOE_EXPERT_CHUNK_ADDRESSES + z * 3 + plane];
+        const uint32_t together = recordBytes ? std::min(chunkHeld, 1u) : chunkHeld;
         const uint64_t bytes =
-            chunkHeld && unitBytes ? (quant_tile_index(chunkHeld * rows - 1, blocks - 1, blocks) + 1) * unitBytes : 0;
+            together && unitBytes ? (chunkHeld - together) * recordBytes +
+                                        (quant_tile_index(together * rows - 1, blocks - 1, blocks) + 1) * unitBytes
+                                  : 0;
         if (!view || view.sizeBytes() < bytes)
           throw std::invalid_argument(std::string("MoE expert ") + name + " chunk " + std::to_string(chunk) + " " +
                                       what + (view.sizeBytes() < bytes ? " buffer holds " +
@@ -717,6 +724,7 @@ ExpertChunks ExpertChunks::of(std::vector<metal::MetalBuffer> planes, uint32_t f
   chunks.floorSlots_ = floorSlots;
   chunks.chunkSlots_ = chunkSlots;
   chunks.slots_ = slots;
+  chunks.recordUnits_ = static_cast<uint32_t>(recordBytes / MOE_EXPERT_RECORD_BYTES);
   chunks.routed_ = {routedOf(gate), routedOf(up), routedOf(down)};
   return chunks;
 }

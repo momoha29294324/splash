@@ -23,6 +23,15 @@ public:
   // The slot for missing key `key`, whose key, if any, the caller evicts.
   // Throws std::runtime_error when every slot is pinned.
   [[nodiscard]] uint32_t claim(uint64_t key, uint64_t load, bool chunk);
+  // As claim(), but takes `slot`, whose key the caller chose to evict.
+  void claimSlot(uint32_t slot, uint64_t key, uint64_t load, bool chunk);
+  // A slot outside the lists, which no claim takes: a free one, or `slot`, whose key the caller chose to evict.
+  [[nodiscard]] uint32_t reserveFree();
+  void reserve(uint32_t slot, uint64_t load);
+  // Back to the free slots.
+  void unreserve(uint32_t slot);
+  // The key and place in the lists of `from` pass to the reserved slot `to`; `from` is reserved then.
+  void exchange(uint32_t from, uint32_t to);
   // For a slot a failed load claimed.
   void free(uint32_t slot);
   void reset();

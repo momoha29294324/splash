@@ -140,7 +140,8 @@ public:
   // in chunks of chunkSlots, for experts that one load's passes alone read.
   [[nodiscard]] static ExpertChunks of(std::vector<metal::MetalBuffer> planes, uint32_t floorSlots,
                                        uint32_t chunkSlots, uint32_t slots, const QuantizedSegment &gate,
-                                       const QuantizedSegment &up, const QuantizedSegment &down, uint32_t guests = 0);
+                                       const QuantizedSegment &up, const QuantizedSegment &down, uint32_t guests = 0,
+                                       uint64_t recordBytes = 0);
   static constexpr uint32_t kMostGuestChunks = 8;
 
   // The live chunks' alone; null for a default value.
@@ -156,6 +157,8 @@ public:
   [[nodiscard]] uint32_t firstGuest() const noexcept { return floorSlots_ + (liveChunks() - 1) * chunkSlots_; }
   [[nodiscard]] uint32_t floorSlots() const noexcept { return floorSlots_; }
   [[nodiscard]] uint32_t chunkSlots() const noexcept { return chunkSlots_; }
+  // As the kernels take it, with the slots' stride where they lie in records.
+  [[nodiscard]] uint32_t chunkSlotsWord() const noexcept { return chunkSlots_ | recordUnits_ << MOE_EXPERT_RECORD_SHIFT; }
   [[nodiscard]] bool empty() const noexcept { return !live_; }
   [[nodiscard]] uint32_t chunks() const noexcept { return live_ ? static_cast<uint32_t>(live_->planes.size()) : 0; }
   [[nodiscard]] uint32_t liveChunks() const noexcept {
@@ -190,6 +193,7 @@ private:
   uint32_t floorSlots_ = 0;
   uint32_t chunkSlots_ = 0;
   uint32_t slots_ = 0;
+  uint32_t recordUnits_ = 0;
   std::array<Routed, 3> routed_{}; // gate, up, down
 };
 

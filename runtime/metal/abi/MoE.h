@@ -140,6 +140,12 @@ static_assert(sizeof(MoeGatherParams) == 8,
 // chunk c's address of projection z (gate, up, down), plane i (plane0, plane1, or meta again without one, meta).
 #define MOE_EXPERT_CHUNK_ADDRESSES 9u
 #define MOE_EXPERT_MAX_CHUNKS 48u
+// A chunk_slots counts a chunk's slots in its lower bits. Where its upper ones are not zero they are the stride of the
+// slots, in units of MOE_EXPERT_RECORD_BYTES: each address is then of the first slot's plane, and the slots may hold
+// experts of several formats.
+#define MOE_EXPERT_RECORD_SHIFT 20u
+#define MOE_EXPERT_RECORD_BYTES 16384u
+#define MOE_EXPERT_MOST_RECORD_BYTES (((1u << (32u - MOE_EXPERT_RECORD_SHIFT)) - 1u) * MOE_EXPERT_RECORD_BYTES)
 
 // Function constant indices. FORMAT0-3: the formats a pass decodes, ascending, the last repeated.
 // STAGED_ONLY, a bool, stays last: the host sets every index below its highest as a uint.
