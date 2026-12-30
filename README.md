@@ -1,5 +1,9 @@
 # Splash
 
+> **This is a fork of Splash 1.9.3, tuned to run Mistral 5 Nano 95B at 47 tok/s on a 24 GB MacBook (base M5, 2.8 bits per weight).**
+> Get the [model and start script](https://huggingface.co/MoScale/Mistral-5-Nano-95B-Uncensored-47tps-24GB-Mac-2.8bpw), or read [what changed](docs/nano-24gb.md).
+> For anything else, use the [official Splash](https://github.com/incoai/splash).
+
 [![CI](https://github.com/incoai/splash/actions/workflows/ci.yml/badge.svg)](https://github.com/incoai/splash/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#quick-start)
