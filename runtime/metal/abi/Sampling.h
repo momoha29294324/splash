@@ -145,9 +145,10 @@ struct SelectorBatchParams {
   uint32_t lanes;
   uint32_t vocabulary;
   uint32_t shards;
+  uint32_t mapped; // the runs' tokens are places in the token map
 };
 
-static_assert(sizeof(SelectorBatchParams) == 20 + 20 * SPLASH_DRAFT_TOKEN_RUNS + 5 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SelectorBatchParams) == 24 + 20 * SPLASH_DRAFT_TOKEN_RUNS + 5 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft selector parameters are the same size on both sides");
 
 // The rows of a verify block after its anchor.

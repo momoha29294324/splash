@@ -229,6 +229,7 @@ struct DFlashDraftStep final {
   std::span<const ops::DraftTreeLane> lanes;
   std::array<uint8_t, ExecutionLimits::maximumBatchWidth> order{};
   std::array<uint32_t, kVocabularies> holding{};
+  bool words = false; // every lane proposes from the draft's own words
 };
 
 // The draft layers and their proposal selection. A lane's logits cover the narrowest of the vocabularies its own text
@@ -301,6 +302,14 @@ private:
   ops::LogitFinishValues finish_;
   // Their heads are planned as the subset's (ops::Projection::plannedAs), so none may add more rows than it holds.
   std::vector<Vocabulary> vocabularies_;
+  // SPLASH_DRAFT_WORDS=FILE: a head of those tokens' rows alone.
+  std::vector<Vocabulary> words_;
+  std::vector<bool> isWord_;
+  metal::MetalBuffer wordMap_;
+  void gatherWords(const ops::Projection &head);
+  [[nodiscard]] const std::vector<Vocabulary> &vocabularies(const DFlashDraftStep &step) const {
+    return step.words ? words_ : vocabularies_;
+  }
   // Each layer's key and value rows of its QKV projection, views of its planes.
   std::vector<ops::Projection> contextKvProjections_;
 };

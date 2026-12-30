@@ -5,6 +5,9 @@
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <array>
 #include <stdexcept>
 #include <string>
@@ -94,6 +97,7 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights, uint32_t longestBloc
       (finish.tokens != head.outputSize &&
        (subset != ops::DraftVocabulary{} || narrowSubset != ops::DraftVocabulary{})))
     throw std::invalid_argument("a draft's head finish holds its tokens, a padded head's over its whole vocabulary");
+  gatherWords(head);
   constexpr ops::DraftVocabulary whole{};
   if (narrowSubset != whole && (subset == whole || narrowSubset.leading > subset.leading ||
                                 narrowSubset.trailing < subset.trailing))
@@ -112,6 +116,45 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights, uint32_t longestBloc
   }
 }
 
+void DFlashDraft::gatherWords(const ops::Projection &head) {
+  const char *path = std::getenv("SPLASH_DRAFT_WORDS");
+  if (!path || head.blocks().segments.size() != 1) return;
+  const ops::QuantizedSegment &from = head.blocks().segments.front();
+  std::vector<uint32_t> words;
+  if (std::FILE *file = std::fopen(path, "rb")) {
+    for (uint32_t word; std::fread(&word, sizeof word, 1, file) == 1;) words.push_back(word);
+    std::fclose(file);
+  }
+  if (words.empty() || words.size() % QUANT_TILE_ROWS || !std::ranges::is_sorted(words) || words.back() >= head.outputSize ||
+      from.isTrellis() || from.isFloat() || !from.plane0.contents())
+    throw std::invalid_argument("the draft's words do not fit its head");
+  const auto rows = static_cast<uint32_t>(words.size());
+  const QuantFormat &format = from.format();
+  const uint32_t groups = head.inputSize / 32;
+  const auto gather = [&](const metal::MetalBuffer &plane, uint32_t units, uint32_t bytes) {
+    if (!plane || !bytes) return metal::MetalBuffer{};
+    metal::MetalBuffer to = backend_.allocateBuffer(uint64_t{rows} * units * bytes, metal::BufferStorage::Shared, "draft/words");
+    const auto *source = static_cast<const uint8_t *>(plane.contents());
+    auto *target = static_cast<uint8_t *>(to.contents());
+    for (uint32_t row = 0; row < rows; ++row)
+      for (uint32_t unit = 0; unit < units; ++unit)
+        std::memcpy(target + quant_tile_index(row, unit, units) * bytes,
+                    source + quant_tile_index(words[row], unit, units) * bytes, bytes);
+    return to;
+  };
+  ops::QuantizedSegment segment = ops::QuantizedSegment::planes(
+      from.formatId, rows, head.inputSize, gather(from.plane0, groups, format.plane0_bytes),
+      gather(from.plane1, groups, format.plane1_bytes), gather(from.meta, groups / format.meta_groups, format.meta_bytes));
+  segment.codes = from.codes;
+  ops::Projection own{rows, head.inputSize, ops::BlockWeights{{std::move(segment)}}};
+  own.destination = head.destination;
+  wordMap_ = backend_.allocateBuffer(uint64_t{rows} * sizeof(uint32_t), metal::BufferStorage::Shared, "draft/word-map");
+  std::ranges::copy(words, static_cast<uint32_t *>(wordMap_.contents()));
+  isWord_.assign(head.outputSize, false);
+  for (const uint32_t word : words) isWord_[word] = true;
+  words_.push_back({{}, {{{0, rows}, {0, 0}}}, own.plannedAs(head.outputSize)});
+}
+
 bool DFlashDraft::proposesFrom(ops::DraftVocabulary vocabulary, std::span<const uint32_t> tokens, uint32_t anchor) {
   const auto holds = [&](uint32_t token) { return vocabulary.holds(token); };
   return holds(anchor) &&
@@ -123,6 +166,22 @@ DFlashDraftStep DFlashDraft::step(std::span<const std::span<const uint32_t>> tok
   DFlashDraftStep step{.lanes = lanes};
   if (tokens.size() != lanes.size() || lanes.size() > step.order.size())
     throw std::invalid_argument("a draft step's lanes, a batch's at most, each have tokens and a tree");
+  if (!words_.empty()) {
+    // Lanes whose text leaves the words more than twice a window propose from the whole head.
+    step.words = true;
+    for (size_t lane = 0; lane < lanes.size(); ++lane) {
+      const std::span<const uint32_t> window = tokens[lane].last(std::min<size_t>(tokens[lane].size(), kVocabularyWindow - 1));
+      const auto others = std::ranges::count_if(window, [&](uint32_t token) { return !isWord_[token]; }) +
+                          !isWord_[lanes[lane].anchor];
+      step.words = step.words && others <= 4;
+      step.order[lane] = static_cast<uint8_t>(lane);
+    }
+    if (step.words) {
+      step.holding[0] = static_cast<uint32_t>(lanes.size());
+      return step;
+    }
+    step.order = {};
+  }
   std::array<size_t, ExecutionLimits::maximumBatchWidth> narrowest{};
   for (size_t lane = 0; lane < lanes.size(); ++lane)
     while (!proposesFrom(vocabularies_[narrowest[lane]].tokens, tokens[lane], lanes[lane].anchor)) ++narrowest[lane];
@@ -139,8 +198,9 @@ ops::DraftLogits DFlashDraft::logits(const DFlashDraftStep &step) const {
   ops::DraftLogits result;
   for (size_t place = 0; place < step.lanes.size(); ++place) result.places[step.order[place]] = static_cast<uint8_t>(place);
   uint64_t first = 0;
-  for (size_t index = 0; index < vocabularies_.size() && step.holding[index]; ++index) {
-    const Vocabulary &vocabulary = vocabularies_[index];
+  const std::vector<Vocabulary> &all = vocabularies(step);
+  for (size_t index = 0; index < all.size() && step.holding[index]; ++index) {
+    const Vocabulary &vocabulary = all[index];
     result.add(vocabulary.added, vocabulary.head.outputSize, step.holding[index], first);
     first += logitFloats(step, index);
   }
@@ -148,7 +208,7 @@ ops::DraftLogits DFlashDraft::logits(const DFlashDraftStep &step) const {
 }
 
 uint64_t DFlashDraft::logitFloats(const DFlashDraftStep &step, size_t index) const {
-  const ops::Projection &head = vocabularies_[index].head;
+  const ops::Projection &head = vocabularies(step)[index].head;
   const uint32_t rows = step.holding[index] * (blockRows(static_cast<uint32_t>(step.lanes.size())) - 1);
   return uint64_t{operators_.decodeLinear().storageRows(rows, head.shape())} * head.outputSize;
 }
@@ -156,7 +216,9 @@ uint64_t DFlashDraft::logitFloats(const DFlashDraftStep &step, size_t index) con
 void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
                                const DFlashDraftStep &step) const {
   const uint32_t lanes = static_cast<uint32_t>(step.lanes.size()), positions = blockRows(lanes) - 1;
-  selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, logits(step), step.lanes,
+  ops::DraftSelectorBuffers mapped = buffers;
+  if (step.words) mapped.tokenMap = wordMap_;
+  selector_.add(graph, mapped, {weights_.predecessorCodebook, weights_.successorCodebook}, logits(step), step.lanes,
                 operators_.draftSelectorShards(lanes, positions), finish_.softcap, positions);
 }
 
@@ -326,12 +388,12 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
   const ops::Linear &target = operators_.decodeLinear();
   ops::PreparedInput prepared = ops::Normalization::addRms(
       graph, buffers.normalized, weights_.finalNorm, buffers.finalHidden, layout.hiddenSize, rows, scratch,
-      target.plan(vocabularies_.front().head, rows).input());
+      target.plan(vocabularies(step).front().head, rows).input());
   // The softcap waits for the selector's edges (addSelection).
   uint64_t first = 0;
-  for (size_t index = 0; index < vocabularies_.size() && step.holding[index]; ++index) {
+  for (size_t index = 0; index < vocabularies(step).size() && step.holding[index]; ++index) {
     const uint64_t floats = logitFloats(step, index);
-    const ops::Projection &head = vocabularies_[index].head;
+    const ops::Projection &head = vocabularies(step)[index].head;
     prepared = target.add(graph,
                           {.input = buffers.finalHidden,
                            .output = backend_.view(buffers.logits, first * sizeof(float), floats * sizeof(float)),

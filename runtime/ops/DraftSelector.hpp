@@ -42,6 +42,8 @@ struct DraftSelectorBuffers final {
   metal::MetalBuffer inputTokens;
   metal::MetalBuffer treeRows;
   metal::MetalBuffer laneRows;
+  // uint32 a token of the logits' runs, ascending; none where those are the vocabulary's own.
+  metal::MetalBuffer tokenMap = {};
 };
 
 // logit(estimate) = slope * logit(q) + intercepts[proposal position], the last one's at the positions past it.

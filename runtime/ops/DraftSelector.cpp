@@ -103,6 +103,7 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   params.vocabulary = vocabulary_;
   params.shards = shards;
   params.runs = logits.count;
+  params.mapped = buffers.tokenMap ? 1 : 0;
   std::ranges::copy(runs, params.run);
   std::bitset<SPLASH_MAXIMUM_BATCH_WIDTH> taken;
   DraftTreeParams tree{};
@@ -157,7 +158,8 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   requireBytes(buffers.treeSizes, uint64_t{count} * sizeof(uint32_t), "draft tree size");
   requireBytes(buffers.treeCaps, treeRows * sizeof(float), "draft tree cap");
   graph.add("draft_select_top16_sharded",
-            {buffers.logits, buffers.partialIds, buffers.partialValues},
+            {buffers.logits, buffers.partialIds, buffers.partialValues,
+             buffers.tokenMap ? buffers.tokenMap : buffers.logits},
             params, {uint64_t{count} * positions * shards, 1, 1});
   graph.add("draft_select_edges",
             {buffers.partialIds, buffers.partialValues, buffers.candidates,
