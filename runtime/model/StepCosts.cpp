@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <iomanip>
 #include <iterator>
@@ -456,7 +457,9 @@ double CostLine::floor(uint32_t lanes, bool constrained) const {
 StepCosts::Choice CostLine::choose(std::span<const std::vector<float>> chances, std::span<const uint32_t> holds,
                                    bool constrained) const {
   const auto lanes = static_cast<uint32_t>(chances.size());
-  const auto floor = static_cast<float>(this->floor(lanes, constrained));
+  auto floor = static_cast<float>(this->floor(lanes, constrained));
+  // SPLASH_FLOOR=P: a fixed floor for one lane. The fitted one follows the SSD's uneven reads and drops good rows.
+  if (static const char *fixed = std::getenv("SPLASH_FLOOR"); fixed && lanes == 1) floor = std::strtof(fixed, nullptr);
   if (holds.size() != chances.size())
     throw std::invalid_argument("a step's lanes hold no rows of their own");
   if (!(floor > 0.0F))
