@@ -93,4 +93,20 @@ std::array<PreparedInput, 2> StreamMix::add(metal::CommandGraph &graph, const me
   return prepared;
 }
 
+void StreamMix::addRead(metal::CommandGraph &graph, const metal::MetalBuffer &streams, const StreamFactors &weights,
+                        StreamShape shape, uint32_t source, metal::MetalBuffer output, RowRegion to, uint32_t rows) {
+  requireShape(shape.hidden);
+  if (!rows || !shape.streams || shape.streams > STREAM_MIX_MAXIMUM_STREAMS || to.column + shape.hidden > to.stride)
+    throw std::invalid_argument("no stream read for the rows");
+  requireBytes(streams, uint64_t{source + rows} * shape.hidden * shape.streams * elementBytes(shape.element),
+               "stream read streams");
+  requireBytes(output, uint64_t{to.row + rows} * to.stride * sizeof(uint16_t), "stream read output");
+  StreamReadParams params{};
+  std::ranges::copy(weights, params.read);
+  params.hidden = shape.hidden, params.streams = shape.streams, params.source_row = source;
+  params.row = to.row, params.stride = to.stride, params.column = to.column;
+  graph.add(kernelInstance("stream_read", shape.element), {streams, std::move(output)}, params,
+            {shape.hidden / 256 + (shape.hidden % 256 != 0), rows, 1}, {256, 1, 1});
+}
+
 } // namespace splash::ops

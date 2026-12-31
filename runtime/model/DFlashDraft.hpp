@@ -85,6 +85,10 @@ struct DFlashDraftLayout final {
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> targetLayers{};
   uint32_t targetLayerCount = 0;
   uint32_t longestBlock = SPLASH_DRAFT_QUERY_ROWS;
+  // Whether a block row proposes the token after its own, the anchor's row the first, rather than its own.
+  bool proposesNext = false;
+  // Whether it reads a hyper-connected target's mixer inputs before their norm.
+  bool readsRaw = false;
 
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
     return {layers, kvHeads, attentionHeadDimension, hiddenSize};

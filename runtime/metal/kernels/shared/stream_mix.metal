@@ -121,3 +121,14 @@ kernel void stream_mix(device Stream *streams [[buffer(0)]], device const bfloat
 }
 template [[host_name("stream_mix")]] kernel decltype(stream_mix<bfloat>) stream_mix<bfloat>;
 template [[host_name("stream_mix_f32")]] kernel decltype(stream_mix<float>) stream_mix<float>;
+
+template <class Stream>
+kernel void stream_read(device const Stream *streams [[buffer(0)]], device bfloat *output [[buffer(1)]],
+                        constant StreamReadParams &p [[buffer(2)]], uint2 at [[thread_position_in_grid]]) {
+  device const Stream *own = streams + ulong(p.source_row + at.y) * p.streams * p.hidden + at.x;
+  float sum = 0.0f;
+  for (uint s = 0; s < p.streams; ++s) sum += float(own[ulong(s) * p.hidden]) * p.read[s];
+  output[ulong(p.row + at.y) * p.stride + p.column + at.x] = bfloat(sum);
+}
+template [[host_name("stream_read")]] kernel decltype(stream_read<bfloat>) stream_read<bfloat>;
+template [[host_name("stream_read_f32")]] kernel decltype(stream_read<float>) stream_read<float>;

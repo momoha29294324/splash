@@ -92,6 +92,8 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
       std::ranges::copy(captureLayers, captureLayerValues.begin());
   }
 
+  // Whether the draft reads the mixers' inputs before their norm (DFlashDraftLayout::readsRaw).
+  bool capturesRaw = false;
   // The start's concurrency limit, which sizes the arenas and a target's own scratch.
   uint32_t lanes = ExecutionLimits::defaultLanes;
   // The most rows of a prompt command, and of a run of a layer's expert passes: past a chunk's, for each two chunks.

@@ -7,6 +7,7 @@
 #include "metal/abi/StreamMix.h"
 #include "ops/Linear.hpp"
 #include "ops/Normalization.hpp"
+#include "ops/RowCopy.hpp"
 
 #include <array>
 #include <cstdint>
@@ -51,6 +52,9 @@ struct StreamPass final {
 struct StreamMix final {
   static std::array<PreparedInput, 2> add(metal::CommandGraph &graph, const metal::MetalBuffer &streams,
                                           const StreamPass &pass, StreamShape shape, uint32_t rows);
+  // The weighted sum of `rows` rows' streams from `source` on, as it is, where `to` places it.
+  static void addRead(metal::CommandGraph &graph, const metal::MetalBuffer &streams, const StreamFactors &weights,
+                      StreamShape shape, uint32_t source, metal::MetalBuffer output, RowRegion to, uint32_t rows);
 };
 
 } // namespace splash::ops

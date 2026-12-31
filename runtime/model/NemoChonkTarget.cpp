@@ -163,11 +163,27 @@ void NemoChonkTarget::addPrefillLayer(PrefillStep &step, uint32_t block) const {
   const std::array<ops::PreparedInput, 2> prepared =
       ops::StreamMix::add(step.graph, s.streams, pass, streamShape(step), step.rows);
   step.normalized = prepared[0];
-  addDraftCapture(step, block, b.normalized);
+  if (geometry_.capturesRaw) addRawCapture(step, block, factors.mixerRead);
+  else addDraftCapture(step, block, b.normalized);
   if (layer.mixture)
     linear.add(step.graph,
                {.input = s.routerInput, .output = s.latentInput, .scratch = b.linearScratch, .prepared = prepared[1]},
                layer.mixture->latentDown, latentDownPlan(step, block));
+}
+
+void NemoChonkTarget::addRawCapture(const PrefillStep &step, uint32_t block, const ops::StreamFactors &weights) const {
+  const uint32_t width = geometry_.hiddenSize, stride = geometry_.capturedHiddenSize();
+  const auto read = [&](uint32_t slot, uint32_t source, const metal::MetalBuffer &to, uint32_t row, uint32_t rows) {
+    ops::StreamMix::addRead(step.graph, step.scratch.streams, weights, streamShape(step), source, to,
+                            {row, stride, slot * width}, rows);
+  };
+  if (step.decode) {
+    if (const auto slot = geometry_.captureSlot(block)) read(*slot, 0, step.decode->capturedTargetHidden, 0, step.rows);
+    return;
+  }
+  forEachPrefillCapture(step, block, [&](uint32_t slot, uint32_t source, uint32_t destination, uint32_t count) {
+    read(slot, source, step.buffers.captured, destination, count);
+  });
 }
 
 ops::LinearPlan NemoChonkTarget::latentDownPlan(const PrefillStep &step, uint32_t block) const {

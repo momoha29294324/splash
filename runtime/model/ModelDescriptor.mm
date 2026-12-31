@@ -1058,7 +1058,9 @@ template <class Layout> DFlashDraftLayout readDraftLayout(NSDictionary *draft, c
   if (requireWhole(flash[@"selector_top_k"], "draft config dflash_config selector_top_k") < SPLASH_DRAFT_CANDIDATES)
     throw std::invalid_argument("draft config dflash_config selector_top_k is less than the " +
                                 std::to_string(SPLASH_DRAFT_CANDIDATES) + " candidates the selector keeps");
-  if (target.draftReads == DraftReads::MixerInputs && stated(flash, @"tap_mode"))
+  const bool raw = target.draftReads == DraftReads::MixerInputs && stated(flash, @"tap_mode") &&
+                   requireString(flash, @"tap_mode", "draft config dflash_config tap_mode") == "raw_readout";
+  if (target.draftReads == DraftReads::MixerInputs && stated(flash, @"tap_mode") && !raw)
     requireEqual(requireString(flash, @"tap_mode", "draft config dflash_config tap_mode"), "readout", "checkpoint",
                  "draft config dflash_config tap_mode");
   // The draft kernels apply neither scale.
@@ -1114,12 +1116,15 @@ template <class Layout> DFlashDraftLayout readDraftLayout(NSDictionary *draft, c
   const bool finalNorm = !targetLayers.empty() && targetLayers.back() == target.layers;
   if (stated(flash, @"capture_final_norm"))
     requireBooleans(flash, "draft config dflash_config", {{"capture_final_norm", finalNorm}});
-  const DFlashDraftLayout layout =
+  DFlashDraftLayout layout =
       draftLayout(target.hiddenSize, target.vocabularySize,
                   requireWhole(draft[@"num_hidden_layers"], "draft config num_hidden_layers"),
                   requireWhole(draft[@"intermediate_size"], "draft config intermediate_size"),
                   requireNumber(rope[@"rope_theta"], "draft config rope_parameters rope_theta").floatValue,
                   targetLayers, heads, epsilon);
+  layout.readsRaw = raw;
+  layout.proposesNext = stated(flash, @"sample_from_anchor") &&
+                        requireBoolean(flash, @"sample_from_anchor", "draft config dflash_config sample_from_anchor");
   // A full layer read as sliding would draft from keys it was not trained on.
   requireLayerTypes(requireArray(draft, @"layer_types", "draft config layer_types"), layout.layers,
                     [](uint32_t) { return @"sliding_attention"; }, "checkpoint", "draft config layer_types");

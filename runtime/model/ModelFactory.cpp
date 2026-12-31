@@ -114,7 +114,11 @@ LoadedModel plannedTarget(metal::MetalBackend &backend, const std::filesystem::p
 
 QwenTargetGeometry targetGeometry(const LoadedModel &model) {
   return std::visit(
-      [&](const auto &weights) { return qwenTargetGeometry(weights, model.descriptor.draft.targetLayerIds()); },
+      [&](const auto &weights) {
+        QwenTargetGeometry geometry = qwenTargetGeometry(weights, model.descriptor.draft.targetLayerIds());
+        geometry.capturesRaw = model.descriptor.draft.readsRaw;
+        return geometry;
+      },
       model.target);
 }
 

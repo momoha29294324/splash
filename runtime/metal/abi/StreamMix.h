@@ -33,4 +33,11 @@ struct StreamMixParams {
   uint32_t storage_rows, scale_inputs[STREAM_MIX_BRANCHES];
 };
 
+// A weighted sum of each row's streams, not normalized, into values [column, column + hidden) of rows of `stride` values.
+struct StreamReadParams {
+  float read[STREAM_MIX_MAXIMUM_STREAMS];
+  uint32_t hidden, streams, source_row, row, stride, column;
+};
+
+static_assert(sizeof(StreamReadParams) == 40, "stream read parameters are 40 bytes on both sides");
 static_assert(sizeof(StreamMixParams) == 92, "stream mix parameters are 92 bytes on both sides");

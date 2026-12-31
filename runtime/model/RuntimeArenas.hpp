@@ -64,8 +64,11 @@ struct RuntimeGeometry final {
                                             bool joinsExperts = false) {
     const DFlashDraftLayout &draft = model.draft.layout;
     return from(model.descriptor, draft,
-                std::visit([&](const auto &weights) { return qwenTargetGeometry(weights, draft.targetLayerIds()); },
-                           model.target),
+                std::visit([&](const auto &weights) {
+                  QwenTargetGeometry geometry = qwenTargetGeometry(weights, draft.targetLayerIds());
+                  geometry.capturesRaw = draft.readsRaw;
+                  return geometry;
+                }, model.target),
                 kvFormat, stateFormat, parts, lanes, shardedSelection, streamElement, joinsExperts);
   }
   // The same, with the cached states in the form `states` holds them.

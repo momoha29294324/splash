@@ -379,7 +379,8 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
   for (uint32_t place = 0, run = 0; place < lanes; place += run) {
     for (run = 1; place + run < lanes && step.order[place + run] == step.order[place] + run;) ++run;
     ops::RowCopy::add(graph, buffers.hidden[layout.layers & 1],
-                      {.row = step.order[place], .stride = queryRows * layout.hiddenSize, .column = layout.hiddenSize},
+                      {.row = step.order[place], .stride = queryRows * layout.hiddenSize,
+                       .column = layout.proposesNext ? 0 : layout.hiddenSize},
                       buffers.normalized, {.row = place, .stride = proposals * layout.hiddenSize}, run,
                       proposals * layout.hiddenSize);
   }

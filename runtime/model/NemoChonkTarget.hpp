@@ -72,6 +72,8 @@ private:
   // The readout, which drafts read past the last block.
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const;
 
+  // Captures the mixer's input of the rows the draft reads, before its norm.
+  void addRawCapture(const PrefillStep &step, uint32_t block, const ops::StreamFactors &weights) const;
   // A mix with the writes of the block before `block`, without reads.
   [[nodiscard]] ops::StreamPass mixBefore(const PrefillStep &step, uint32_t block) const;
   void addMixer(PrefillStep &step, const NemoChonkDeltaWeights &mixer) const;
