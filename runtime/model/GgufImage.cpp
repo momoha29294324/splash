@@ -13,6 +13,7 @@
 #include <bit>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -676,8 +677,12 @@ uint32_t floatKernelType(uint32_t type, const PlanOptions &options, const Weight
 void splitHead(Image &image) {
   if (image.repacks.empty()) return;
   Repack &head = image.repacks.back();
-  if (head.norms || !quant_splits(head.format)) return;
-  head.plane1 = head.plane0 + head.rows * (head.columns / 32) * QUANT_LEADING_BYTES;
+  if (head.norms || head.uniform || !quant_splits(head.format)) return;
+  if (head.format == GGUF_FMT_Q4K) {
+    const char *enabled = std::getenv("SPLASH_HEAD2");
+    if (enabled && std::string_view(enabled) == "0") return;
+  }
+  head.plane1 = head.plane0 + head.rows * (head.columns / 32) * quant_leading_bytes(head.format);
   head.norms = alignWeightOffset(image.bytes);
   image.bytes = alignWeightOffset(head.norms + head.rows * sizeof(float));
 }

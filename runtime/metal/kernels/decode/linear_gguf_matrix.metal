@@ -2,6 +2,7 @@
 // in simdgroup, then partition order, so a value does not depend on the other columns or rows.
 #pragma clang fp reassociate(off)
 #include "metal/abi/Gguf.h"
+#include "metal/abi/VerifyTree.h"
 #include "metal/kernels/common/gguf_matrix_tile.h"
 #include "metal/kernels/common/gguf_segments.h"
 #include "metal/kernels/common/gguf_tile.h"
@@ -60,7 +61,7 @@ inline void tile_sums(device const bfloat *rows, uint K, Planes planes, uint col
                                                GGUF_COLUMN_SPLITS, shared.table, ushort(lane), fold);
   };
   // Selected once, outside the K loop.
-  constexpr bool shortTile = Fragments == 1 && (F::Id == GGUF_FMT_Q4K || is_same<F, FmtAF4G64>::value ||
+  constexpr bool shortTile = Fragments == 1 && ((F::Id & ~(GGUF_FMT_SPLIT | GGUF_FMT_LEADING)) == GGUF_FMT_Q4K || is_same<F, FmtAF4G64>::value ||
                                                 is_same<F, FmtAF4G128>::value);
   if (shortTile && live <= 8)
     sums(integral_constant<ushort, 8>());
@@ -121,6 +122,9 @@ struct RankedRow {
   atomic_uint floor;
   float norm;
   atomic_uint best[GGUF_RANKED_TOKENS];
+  float margin;
+  uint seed, live;
+  atomic_uint reads;
 };
 static_assert(sizeof(RankedRow) == sizeof(GgufRankedRow), "a ranked row is the same on both sides");
 // A simdgroup adds a tile's greatest key to the row's best. Those are of different tiles, so their least is a floor.
@@ -139,32 +143,38 @@ inline void rank(device RankedRow &row, uint most, uint key, uint lane) {
                                                                          memory_order_relaxed)));
   }
 }
-// The leading bits give each logit to within `norms` times the row's norm. Where that reaches a row's floor, the tile
-// reads its whole codes: every logit at or above the last floor is then the whole head's, bit for bit.
+// For 8-bit codes the residual norm gives a Cauchy-Schwarz bound. Q4_K uses eight standard
+// deviations instead: an empirical screen, not a worst-case bound. Only whole tiles raise floors.
 template <ushort Fragments>
 inline void project_ranked(device const bfloat *input, Planes planes, device const float *norms,
                            device RankedRow *ranked, device float *output, constant GgufRankedParams &params, uint tile,
                            uint sg, uint lane, threadgroup Shared &shared) {
   const GgufColumnParams p = params.column;
-  const uint tid = sg * 32 + lane, K = p.input_size, groups = K / 32, live = p.rows;
-  const uint column0 = tile * GGUF_COLUMN_COLUMNS;
+  const uint tid = sg * 32 + lane, K = p.input_size, groups = K / 32;
+  const uint live = params.most ? p.rows : min(p.rows, ranked[0].live);
+  if (params.seed && tile >= live) return;
+  const uint column0 = (params.seed ? ranked[tile].seed : tile) * GGUF_COLUMN_COLUMNS;
+  if (column0 >= params.tokens) return;
   float own[Fragments][kOutputs];
   output_formats<float>()(p.format, [&](auto f) {
     typedef decltype(f) F;
     if constexpr (F::Id & GGUF_FMT_SPLIT) {
-      tile_sums<typename F::Leading, Fragments, false>(input, K, planes, column0, 0, groups, live, sg, lane, shared, own);
-      bool reaches = false;
-      each_element(live, tid, own, [&](uint row, uint column, float value) {
-        const float most = value + norms[column0 + column] * ranked[row].norm;
-        reaches |= logit_key(most) >= atomic_load_explicit(&ranked[row].floor, memory_order_relaxed);
-      });
-      const uint any = simd_or(uint(reaches));
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (lane == 0) shared.parts[sg][0][0] = float(any);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      float reached = 0.0f;
-      for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) reached += shared.parts[s][0][0];
-      if (reached == 0.0f) return;
+      if (!params.seed) {
+        tile_sums<typename F::Leading, Fragments, false>(input, K, planes, column0, 0, groups, live, sg, lane, shared, own);
+        bool reaches = false;
+        each_element(live, tid, own, [&](uint row, uint column, float value) {
+          const float upper = value + norms[column0 + column] * ranked[row].norm;
+          reaches |= logit_key(upper) >= atomic_load_explicit(&ranked[row].floor, memory_order_relaxed);
+        });
+        const uint any = simd_or(uint(reaches));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0) shared.parts[sg][0][0] = float(any);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float reached = 0.0f;
+        for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) reached += shared.parts[s][0][0];
+        if (reached == 0.0f) return;
+      }
+      if (!params.most && !tid) atomic_fetch_add_explicit(&ranked[0].reads, 1u, memory_order_relaxed);
       tile_sums<F, Fragments, false>(input, K, planes, column0, 0, groups, live, sg, lane, shared, own);
       // A simdgroup's elements o are a row's columns.
 #pragma unroll
@@ -174,13 +184,22 @@ inline void project_ranked(device const bfloat *input, Planes planes, device con
           const uint row = fi * GGUF_FRAGMENT_ROWS + o * GGUF_COLUMN_SPLITS + sg;
           if (row >= live) continue;
           const uint key = simd_max(column0 + lane < params.tokens ? logit_key(own[fi][o]) : kNoKey);
-          rank(ranked[row], params.most, key, lane);
+          if constexpr (F::Id == (GGUF_FMT_Q4K | GGUF_FMT_SPLIT)) {
+            if (!lane) {
+              const uint floor = logit_key(key_logit(key) - ranked[row].margin);
+              atomic_fetch_max_explicit(&ranked[row].floor, floor, memory_order_relaxed);
+            }
+          } else {
+            rank(ranked[row], params.most, key, lane);
+          }
         }
     }
   });
-  each_element(live, tid, own, [&](uint row, uint column, float value) {
-    output[ulong(row) * p.out_stride + column0 + column] = value;
-  });
+  // Seed groups can coincide. They only publish atomic maxima, never logits.
+  if (!params.seed)
+    each_element(live, tid, own, [&](uint row, uint column, float value) {
+      output[ulong(row) * p.out_stride + column0 + column] = value;
+    });
 }
 
 // A hyper-connection mix's up projection (LinearEpilogue::HyperMix): adds normalized * sigmoid(sum) of streams 0..3,
@@ -401,12 +420,8 @@ inline void project_trellis(device const bfloat *input, device const uint *tiles
 GGUF_MATRIX_RANKED(gguf_matrix_ranked_m16, 1)
 GGUF_MATRIX_RANKED(gguf_matrix_ranked_m32, 2)
 #undef GGUF_MATRIX_RANKED
-// Empties a row's ranks and takes its input's norm.
-kernel void gguf_rank_rows(device const bfloat *input [[buffer(0)]], device GgufRankedRow *ranked [[buffer(1)]],
-                           constant uint &inputs [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
-                           uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-                           uint lane [[thread_index_in_simdgroup]]) {
-  threadgroup float parts[GGUF_COLUMN_SPLITS];
+inline float rank_norm(device const bfloat *input, uint inputs, uint row, uint tid, uint sg, uint lane,
+                       threadgroup float *parts) {
   float sum = 0.0f;
   for (uint i = tid; i < inputs; i += GGUF_COLUMN_THREADS) {
     const float x = float(input[ulong(row) * inputs + i]);
@@ -415,12 +430,44 @@ kernel void gguf_rank_rows(device const bfloat *input [[buffer(0)]], device Gguf
   sum = simd_sum(sum);
   if (lane == 0) parts[sg] = sum;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < GGUF_RANKED_TOKENS) ranked[row].best[tid] = kNoKey;
-  if (tid) return;
+  if (tid) return 0.0f;
   float total = 0.0f;
   for (uint s = 0; s < GGUF_COLUMN_SPLITS; ++s) total += parts[s];
+  return sqrt(total);
+}
+// Empties a row's ranks and takes its input's norm.
+kernel void gguf_rank_rows(device const bfloat *input [[buffer(0)]], device GgufRankedRow *ranked [[buffer(1)]],
+                           constant uint &inputs [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float parts[GGUF_COLUMN_SPLITS];
+  const float norm = rank_norm(input, inputs, row, tid, sg, lane, parts);
+  if (tid < GGUF_RANKED_TOKENS) ranked[row].best[tid] = kNoKey;
+  if (tid) return;
   ranked[row].floor = kNoKey;
-  ranked[row].norm = sqrt(total);
+  ranked[row].norm = norm;
+}
+// draft_verify_rows packs the lanes consecutively, then pads to the step size. No padded row
+// contributes a seed or a test of a tile. The norm includes z so that the hot loop takes one product.
+kernel void gguf_min_p_rows(device const bfloat *input [[buffer(0)]], device GgufRankedRow *ranked [[buffer(1)]],
+                            device const SplashLaneRows *layout [[buffer(2)]], device const uint *tokens [[buffer(3)]],
+                            constant GgufMinPParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+  const SplashLaneRows last = layout[p.lanes - 1];
+  const uint live = last.first + last.rows;
+  if (row >= live) return;
+  threadgroup float parts[GGUF_COLUMN_SPLITS];
+  const float norm = rank_norm(input, p.inputs, row, tid, sg, lane, parts);
+  if (tid) return;
+  uint batch = 0;
+  while (batch + 1 < p.lanes && row >= layout[batch + 1].first) ++batch;
+  ranked[row].floor = kNoKey;
+  ranked[row].norm = 8.0f * norm;
+  ranked[row].margin = p.margin[batch];
+  ranked[row].seed = tokens[row] / GGUF_COLUMN_COLUMNS;
+  ranked[row].live = live;
+  ranked[row].reads = 0;
 }
 // The most a unit input moves a logit past its leading bits' sum (Cauchy-Schwarz), and 2^-11 |W| for the rounding.
 kernel void gguf_split_norms(device uchar *w0 [[buffer(0)]], device uchar *w1 [[buffer(1)]],
@@ -450,7 +497,10 @@ kernel void gguf_split_norms(device uchar *w0 [[buffer(0)]], device uchar *w1 [[
     }
   });
   moved = simd_sum(moved), whole = simd_sum(whole);
-  if (lane == 0) norms[row] = sqrt(moved) * (1.0f + 0x1p-10f) + sqrt(whole) * 0x1p-11f;
+  if (lane == 0)
+    norms[row] = p.format == (GGUF_FMT_Q4K | GGUF_FMT_SPLIT)
+                     ? sqrt(moved / float(p.input_size))
+                     : sqrt(moved) * (1.0f + 0x1p-10f) + sqrt(whole) * 0x1p-11f;
 }
 GGUF_MATRIX_ROWS(1, false, m16)
 GGUF_MATRIX_ROWS(2, false, m32)

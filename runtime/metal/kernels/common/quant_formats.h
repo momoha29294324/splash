@@ -715,6 +715,42 @@ template <class F, bool Whole> struct FmtSplit {
     return k;
   }
 };
+// Both Q4_K planes have Q2_K's chunk layout. Rejoin pairs before dequantization so that the
+// complete read has exactly Q4_K's coefficients, rounding and accumulation order.
+template <bool Whole> struct FmtSplit<FmtQ4K, Whole> {
+  enum : uint { MetaBytes = FmtQ4K::MetaBytes };
+  enum : ushort { MetaGroups = FmtQ4K::MetaGroups, Zero = 0, Group = 32 };
+  static constexpr constant QuantKind Kind = QuantLinear;
+  static constexpr constant bool ScaleInChunk = false, OwnScales = false;
+  typedef FmtQ4K::Meta Meta;
+  typedef FmtQ4K::Chunk Chunk;
+  static Meta loadMeta(device uchar *m) { return FmtQ4K::loadMeta(m); }
+  static uint4 codes(Chunk q) { return FmtQ4K::codes(q); }
+  enum : uint { Id = GGUF_FMT_Q4K | (Whole ? GGUF_FMT_SPLIT : GGUF_FMT_LEADING),
+                P0 = quant_leading_bytes(GGUF_FMT_Q4K), P1 = Whole ? quant_trailing_bytes(GGUF_FMT_Q4K) : 0 };
+  typedef FmtSplit<FmtQ4K, false> Leading;
+  struct Payload { FmtQ2K::Payload high, low; };
+  static Payload load(device uchar *p0, device uchar *p1) {
+    Payload w{FmtQ2K::load(p0, p0), {}};
+    if constexpr (Whole) w.low = FmtQ2K::load(p1, p1);
+    return w;
+  }
+  static Chunk chunk(Payload w, ushort c) {
+    const uint high = FmtQ2K::chunk(w.high, c);
+    if constexpr (Whole) return (high << 2) | FmtQ2K::chunk(w.low, c);
+    return high;
+  }
+  static Chunk loadChunk(device uchar *p0, device uchar *p1, ushort c) {
+    const uint high = FmtQ2K::loadChunk(p0, p0, c);
+    if constexpr (Whole) return (high << 2) | FmtQ2K::loadChunk(p1, p1, c);
+    return high;
+  }
+  static QuantCoef coef(Meta mt, ushort j) {
+    const QuantCoef k = FmtQ4K::coef(mt, j);
+    if constexpr (Whole) return k;
+    return {k.s * 4.0f, k.m + k.s * 1.5f};
+  }
+};
 template <class F> using FmtSplitWhole = FmtSplit<F, true>;
 template <class F> using FmtSplitLeading = FmtSplit<F, false>;
 
@@ -770,7 +806,7 @@ inline void quant_register_format_switch(uint format, Body body) {
   }
 }
 #undef QUANT_FORMAT_CASE
-#define QUANT_SPLIT_FORMATS(X)                                                                                      \
+#define QUANT_SPLIT_FORMATS(X) X(FmtQ4K, q4k)                                                                                      \
   X(FmtQ80, q80) X(FmtAF8G32, af8g32) X(FmtAF8G64, af8g64) X(FmtAF8G128, af8g128) X(FmtZP8G32, zp8g32)             \
   X(FmtZP8G64, zp8g64) X(FmtZP8G128, zp8g128)
 struct head_quant_format {

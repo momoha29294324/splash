@@ -99,8 +99,9 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   if (matrix ? !keepMatrix && prefillTakes(calibration, w.rows, w.matrix, unit) : w.rows > kMaximumStagedRows)
     return {.tile = LinearTile::GgufPrefill};
   const bool gateUp = w.epilogue == LinearEpilogue::GateUp;
-  // The column tile's only gate/up form is one format in one pass, and it reads no split planes.
-  if (w.rows <= GGUF_COLUMN_ROWS && !unit.segments.split && w.epilogue != LinearEpilogue::UpWithGate &&
+  // Keep the original accumulation order for small Q4_K heads, even in split planes.
+  if (w.rows <= GGUF_COLUMN_ROWS && (!unit.segments.split || unit.segments.splitQ4K) &&
+      w.epilogue != LinearEpilogue::UpWithGate &&
       (!gateUp || unit.oneFormat))
     return {.tile = LinearTile::GgufColumn,
             .splits = columnSplits(n, k, unit.segments.weightBits16, cores),
@@ -211,6 +212,7 @@ SegmentFormats segmentFormats(std::span<const Projection *const> projections) no
       formats.matrixInt8Takes &= quant_prefill_int8_plane_format(s.kernelFormat());
       formats.int8Teams &= quant_prefill_int8_team_format(s.kernelFormat());
       formats.split |= s.codes == QuantizedSegment::Codes::Split || s.codes == QuantizedSegment::Codes::Leading;
+      formats.splitQ4K |= s.codes == QuantizedSegment::Codes::Split && s.formatId == GGUF_FMT_Q4K;
       const uint64_t n = uint64_t{s.outputSize} * s.inputSize;
       weights += n;
       bytes += n * s.format().block_bytes / s.format().block_elements;

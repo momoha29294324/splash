@@ -2,6 +2,7 @@
 
 // GGUF projection parameters and tile geometry shared by host dispatch code and Metal kernels.
 #include "metal/abi/QuantFormat.h"
+#include "metal/abi/ExecutionGeometry.h"
 
 // A group is 32 inputs, a span 64.
 // A plane tile is QUANT_TILE_ROWS rows of weights, a column tile one threadgroup's GGUF_TILE_COLUMNS output columns.
@@ -118,16 +119,25 @@ static_assert(sizeof(GgufMatrixFusedParams) == 56, "GGUF matrix fused parameters
 // A split head's ranked read (ops::Linear::addRankedHead). Logits compare by their logit_key.
 #define GGUF_RANKED_TOKENS 64u
 struct GgufRankedRow {
-  uint32_t floor;                     // no greater than the key of the row's `most`-th greatest logit
+  uint32_t floor;                     // least key admitted by the ranked read
   float norm;                         // of the input row
   uint32_t best[GGUF_RANKED_TOKENS];  // the greatest logits of `most` column tiles
+  float margin;                       // min-p only
+  uint32_t seed;                      // the proposed token's tile
+  uint32_t live;                      // packed rows the GPU placed
+  uint32_t reads;                     // whole tiles, counted in row zero
+};
+struct GgufMinPParams {
+  uint32_t inputs, lanes;
+  float margin[SPLASH_MAXIMUM_BATCH_WIDTH];  // -temperature * log(min_p), with rounding slack
 };
 struct GgufRankedParams {
   GgufColumnParams column;
-  uint32_t most;    // the ranks a row needs, 1 to GGUF_RANKED_TOKENS
+  uint32_t most;    // 1 to GGUF_RANKED_TOKENS for top-k, 0 for min-p
   uint32_t tokens;  // the leading columns that count
+  uint32_t seed;    // prime min-p floors with the proposed tokens' tiles
 };
-static_assert(sizeof(GgufRankedParams) == 32, "GGUF ranked parameters are 32 bytes on both sides");
+static_assert(sizeof(GgufRankedParams) == 36, "GGUF ranked parameters are 36 bytes on both sides");
 
 // Table16 layout, per tile of GGUF_TABLE16_ROWS rows of `width` inputs (the last padded): the X^T table in bfloat,
 // then fp32 chain seeds [width / 16][8 rows] and sums [width / 32][8 rows].

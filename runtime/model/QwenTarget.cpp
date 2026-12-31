@@ -513,8 +513,8 @@ void QwenTarget::addHead(metal::CommandGraph &graph, const ops::Linear &linear, 
                          metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
                          ops::PreparedInput prepared, const ops::HeadRanks &ranks) const {
   const ops::LinearBuffers buffers{.input = std::move(input), .output = logits, .scratch = scratch, .prepared = prepared};
-  if (ranks.most) linear.addRankedHead(graph, buffers, vocabularyProjection(), rows, ranks);
-  if (!ranks.most || graph.preparesAlternates())
+  if (ranks.rows) linear.addRankedHead(graph, buffers, vocabularyProjection(), rows, ranks);
+  if (!ranks.rows || graph.preparesAlternates())
     linear.add(graph, buffers, vocabularyProjection(), linear.plan(vocabularyProjection(), rows));
   if (geometry_.finishesLogits())
     ops::LogitFinish::add(graph, std::move(logits), geometry_.vocabularySize, rows, geometry_.logitFinish(), ranks.rows);

@@ -2,6 +2,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/Gguf.h"
 #include "metal/abi/Sampling.h"
 #include "metal/MetalBackend.hpp"
 #include "ops/LaneRows.hpp"
@@ -135,6 +136,9 @@ public:
 
   // How many of a row's greatest logits the lanes' selections read; 0 where one may read past GGUF_RANKED_TOKENS.
   [[nodiscard]] static uint32_t ranks(std::span<const SamplingPolicy> policies) noexcept;
+
+  // Only for unconstrained min-p sampling where the raw maximum also sets the selection threshold.
+  [[nodiscard]] static std::optional<GgufMinPParams> minPRanks(std::span<const SamplingPolicy> policies) noexcept;
 
   // Rebuilds a request's penalty words from its history: its prompt, then its generatedTokens outputs.
   // Every token must be inside the vocabulary.

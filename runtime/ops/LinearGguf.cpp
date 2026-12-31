@@ -2,6 +2,7 @@
 
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/VerifyTree.h"
 #include "metal/abi/Trellis.h"
 #include "metal/abi/HyperConnection.h"
 #include "ops/BufferExtent.hpp"
@@ -889,7 +890,7 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
 void Linear::addRankedHead(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &head, uint32_t rows,
                            const HeadRanks &ranks) const {
   requireQuadLanes(calibration_);
-  if (!head.ranks(rows) || !rows || !ranks.most || ranks.most > GGUF_RANKED_TOKENS || !ranks.tokens ||
+  if (!head.ranks(rows) || !rows || ranks.most > GGUF_RANKED_TOKENS || !ranks.tokens ||
       ranks.tokens > head.outputSize)
     throw std::invalid_argument("invalid ranked head");
   const QuantizedSegment &s = head.blocks().segments.front();
@@ -900,12 +901,28 @@ void Linear::addRankedHead(metal::CommandGraph &graph, const LinearBuffers &b, c
   requireBytes(b.input, uint64_t{storage} * k * 2, "ranked head input");
   requireBytes(b.output, uint64_t{rows} * n * sizeof(float), "ranked head output");
   requireBytes(ranks.rows, uint64_t{rows} * sizeof(GgufRankedRow), "ranked rows");
-  graph.add("gguf_rank_rows", {b.input, ranks.rows}, k, {rows, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
-  graph.add("gguf_matrix_ranked_m" + std::to_string(storage),
-            {b.input, s.plane0, s.plane1, s.meta, s.norms, ranks.rows, b.output},
-            GgufRankedParams{{rows, k, n, 0, s.kernelFormat(), 1}, ranks.most, ranks.tokens},
-            {n / GGUF_COLUMN_COLUMNS, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
-  specializeFormats(graph, std::array{&s});
+  const auto project = [&](bool seed) {
+    graph.add("gguf_matrix_ranked_m" + std::to_string(storage),
+              {b.input, s.plane0, s.plane1, s.meta, s.norms, ranks.rows, b.output},
+              GgufRankedParams{{rows, k, n, 0, s.kernelFormat(), 1}, ranks.most, ranks.tokens, seed},
+              {seed ? rows : n / GGUF_COLUMN_COLUMNS, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+    specializeFormats(graph, std::array{&s});
+  };
+  if (s.formatId == GGUF_FMT_Q4K) {
+    GgufMinPParams p = ranks.minP;
+    if (ranks.most || !p.lanes || p.lanes > rows || p.lanes > SPLASH_MAXIMUM_BATCH_WIDTH)
+      throw std::invalid_argument("invalid min-p head");
+    p.inputs = k;
+    requireBytes(ranks.laneRows, uint64_t{p.lanes} * sizeof(SplashLaneRows), "min-p lanes");
+    requireBytes(ranks.inputTokens, uint64_t{rows} * sizeof(uint32_t), "min-p proposals");
+    graph.add("gguf_min_p_rows", {b.input, ranks.rows, ranks.laneRows, ranks.inputTokens}, p,
+              {rows, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+    project(true);
+  } else {
+    if (!ranks.most) throw std::invalid_argument("missing top-k ranks");
+    graph.add("gguf_rank_rows", {b.input, ranks.rows}, k, {rows, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
+  }
+  project(false);
 }
 
 // Float segments run over the step's rows, whatever the rows of the plan's tiles.

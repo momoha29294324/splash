@@ -335,11 +335,13 @@ struct LinearBuffers final {
   PreparedInput prepared{};
 };
 
-// A selection among each row's `most` greatest logits of a head's first `tokens`.
+// Select the greatest `most` logits, or when most is zero screen by the packed lanes' min-p margins.
 struct HeadRanks final {
   metal::MetalBuffer rows;  // GgufRankedRow [rows]
   uint32_t most = 0;
   uint32_t tokens = 0;
+  GgufMinPParams minP{};
+  metal::MetalBuffer laneRows{}, inputTokens{};
 };
 
 // EveryStep, for a target trained with int8 inputs, rounds those of its projections at any rows, no attention queries.
@@ -396,8 +398,8 @@ public:
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,
                     const Projection *gate = nullptr) const;
-  // Logits that at or above a row's final floor, its `most` greatest among them, are the bits of the whole codes on the
-  // matrix tile, and elsewhere only lie below it. Takes a head that ranks (Projection::ranks) and plain input.
+  // Re-evaluate candidate tiles with the complete codes. The 8-bit top-k screen is deterministic,
+  // the Q4_K min-p screen statistical. Takes a head that ranks (Projection::ranks) and plain input.
   void addRankedHead(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &head, uint32_t rows,
                      const HeadRanks &ranks) const;
 

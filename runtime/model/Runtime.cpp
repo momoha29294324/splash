@@ -195,10 +195,12 @@ StateAdmission admitIdleLane(const QwenStateStorage &states, uint32_t lanes,
   return {{}, StateFailure::ConcurrencyLimit};
 }
 
-ops::Projection withoutLora(const ops::Projection &head) {
+ops::Projection draftHead(const ops::Projection &head) {
   ops::Projection result = head;
   result.lora = {};
-  return result;
+  // Keep the draft's Q4_K logits intact. The high plane alone is only a screening estimate.
+  if (result.ranks(1) && result.blocks().segments.front().formatId == GGUF_FMT_Q4K) return result;
+  return result.leadingBits();
 }
 
 DFlashPrefillBuffers draftPrefillBuffers(const PrefillArena &arena, uint32_t chunk) {
@@ -609,9 +611,9 @@ struct Runtime::Impl {
                                                 geometry.prefillChunks);
                         },
                         value.model.target)),
-        // The draft runs without the adapter, and reads a split head by its leading bits.
+        // The draft runs without the adapter.
         draftModel(value.model.draft, geometry.draft.longestBlock, value.backend, operators,
-                   withoutLora(targetModel->vocabularyProjection()).leadingBits(),
+                   draftHead(targetModel->vocabularyProjection()),
                    geometry.target.draftVocabulary, geometry.target.draftLogitFinish(), geometry.target.stopTokens,
                    geometry.target.narrowDraftVocabulary),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
@@ -1296,8 +1298,21 @@ struct Runtime::Impl {
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (capturingTargetLogits) return {};
 #endif
-    const uint32_t most = ops::Sampling::ranks(std::span(policies).first(entries.size()));
-    if (!most || !targetModel->vocabularyProjection().ranks(rows)) return {};
+    const ops::Projection &head = targetModel->vocabularyProjection();
+    if (!head.ranks(rows)) return {};
+    const auto batch = std::span(policies).first(entries.size());
+    if (head.blocks().segments.front().formatId == GGUF_FMT_Q4K) {
+      // The short column tile and partitioned matrix plans have their own reduction order.
+      const auto config = operators.decodeLinear().plan(head, rows).configuration();
+      if (geometry.target.logitSoftcap != 0.0F || config.tile != ops::LinearTile::GgufMatrix || config.splits != 1)
+        return {};
+      const auto minP = ops::Sampling::minPRanks(batch);
+      if (!minP) return {};
+      return {decodeArena->all(DecodeTensor::HeadRanks), 0, geometry.target.tokens(), *minP,
+              decodeArena->batchSlice(DecodeTensor::LaneLayout, minP->lanes), decodeArena->all(DecodeTensor::InputTokens)};
+    }
+    const uint32_t most = ops::Sampling::ranks(batch);
+    if (!most) return {};
     return {decodeArena->all(DecodeTensor::HeadRanks), most, geometry.target.tokens()};
   }
   ops::SamplingBuffers samplingBuffers(uint32_t lanes) const {

@@ -1327,6 +1327,14 @@ void rankedRows(MetalBackend &backend) {
               of({.excludedToken = 7}) == 2 && !of({0, 1.0F}) && !of({GGUF_RANKED_TOKENS + 1, 1.0F}) &&
               !of({.constrained = true}) && !of({.penalties = {.presence = 0.5F}}),
           "a selection that reads every logit ranked a head, or one that does not read them did not");
+  const auto minP = [](SamplingPolicy p) { return Sampling::minPRanks({&p, 1}).has_value(); };
+  require(minP({.temperature = 1, .minP = 0.005F}) && !minP({}) && !minP({.temperature = 1}) &&
+              !minP({.topK = 10, .temperature = 1, .minP = 0.005F}) &&
+              !minP({.temperature = 1, .constrained = true, .minP = 0.005F}) &&
+              !minP({.temperature = 1, .excludesStopTokens = true, .minP = 0.005F}) &&
+              !minP({.temperature = 1, .penalties = {.repetition = 1.2F}, .minP = 0.005F}) &&
+              !minP({.temperature = 1, .minP = 0.005F, .excludedToken = 7}) && !Sampling::minPRanks(policies),
+          "min-p ranked an ineligible policy or missed an eligible one");
   policies[2] = {0, 1.0F};
   const std::vector<uint32_t> open = select(0, {});
   require(!open[open.size() - 2] && open.back() == ~0U, "a row that keeps every token searched for its last");

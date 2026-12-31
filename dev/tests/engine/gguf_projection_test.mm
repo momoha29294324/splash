@@ -1,6 +1,7 @@
 // In every format a tile takes, against fp64 over GGML's dequantized weights. Each check forces its tile.
 #include "GgufFormatReference.hpp"
 #include "LinearNumerics.hpp"
+#include "MinPHead.hpp"
 #include "TestBuffers.hpp"
 #include "TestChecks.hpp"
 #include "metal/CommandGraph.hpp"
@@ -2686,6 +2687,55 @@ void splitHeads(MetalBackend &backend) {
   section("split heads: whole, ranked, and at the bound");
 }
 
+void minPHead(MetalBackend &backend) {
+  constexpr uint32_t N = 8192, K = 3072;
+  std::mt19937 random(1789);
+  const auto native = upload(backend, makeNative(Q4K, N, K, random));
+  const auto plain = test::min_p::pack(backend, native, N, K, false);
+  const auto split = test::min_p::pack(backend, native, N, K, true);
+  const Linear linear(backend.capabilities(), Int8Activations::On, StepKind::Decode);
+  std::normal_distribution<float> gaussian;
+  std::student_t_distribution<float> tails(2.5F);
+  const std::array policies{SamplingPolicy{.temperature = 1.0F, .minP = 0.005F},
+                            SamplingPolicy{.temperature = 0.7F, .minP = 0.1F}};
+  for (const bool heavy : {false, true}) {
+    uint64_t admitted = 0, selected = 0, skipped = 0;
+    for (const uint32_t rows : {4u, 8u, 16u, 24u}) {
+      const std::array layout{LaneRows{0, rows / 2}, LaneRows{rows / 2, rows / 2 - 1}};
+      test::min_p::Batch batch(backend, plain, split, rows, layout, policies);
+      auto *x = static_cast<uint16_t *>(batch.input.contents());
+      std::memset(x, 0, batch.input.sizeBytes()); // A zero padding row would make every tile whole.
+      for (uint32_t i = 0; i < batch.live * K; ++i)
+        x[i] = floatToBf16(heavy ? tails(random) : gaussian(random));
+      for (uint32_t i = 0; i < rows; ++i)
+        static_cast<uint32_t *>(batch.buffers.inputTokens.contents())[i] = random() % N;
+      batch.run(batch.baseline);
+      CommandGraph whole;
+      linear.add(whole, {.input = batch.input, .output = batch.screened}, split,
+                 Linear::plan({{N, K}, rows}, {.tile = LinearTile::GgufMatrix}, FloatOutput::Float32));
+      batch.run(whole);
+      test::require(!std::memcmp(batch.full.contents(), batch.screened.contents(), rows * N * 4),
+                    "Q4_K split changed whole logits");
+      std::memset(batch.screened.contents(), 0xa5, batch.screened.sizeBytes());
+      batch.run(batch.ranked);
+      test::require(batch.reads() >= batch.live && batch.reads() <= N / GGUF_COLUMN_COLUMNS + batch.live,
+                    "Q4_K counted tiles outside the live rows");
+      skipped += N / GGUF_COLUMN_COLUMNS + batch.live - batch.reads();
+      admitted += batch.compare();
+      selected += batch.live;
+      for (uint32_t seed = 1; seed <= 4; ++seed) {
+        for (auto &p : batch.policies) p.noise = samplingNoise(100 + seed, seed);
+        test::require(batch.draw(false) == batch.draw(true), "Q4_K selected a different token");
+        selected += batch.live;
+      }
+    }
+    test::require(skipped > 0, "Q4_K never skipped a tile");
+    std::cout << "min-p Q4_K " << (heavy ? "Student t" : "Gaussian") << " admitted " << admitted
+              << ", same draws " << selected << ", skipped tiles " << skipped << '\n';
+  }
+  section("min-p Q4_K split and whole logits");
+}
+
 // GGUF_PROJECTION_ONLY=name[,name...] runs the sections of those names alone.
 bool wants(const char *name) {
   const char *only = std::getenv("GGUF_PROJECTION_ONLY");
@@ -2804,6 +2854,7 @@ int main(int argc, char **argv) {
       }
       if (wants("uniform") && testedFormat(Q4K)) uniformQ4K(backend, linear);
       if (wants("split") && matrixRuns(linear)) splitHeads(backend);
+      if (wants("head2") && matrixRuns(linear)) minPHead(backend);
       if (wants("gather")) {
         tokenGather(backend);
         stagedGather(backend);

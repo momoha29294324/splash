@@ -31,7 +31,7 @@ inline void project(device const bfloat *input, Planes planes, Planes up, device
              last = begin + (sg + 1) * (end - begin) / GGUF_COLUMN_SPLITS;
   const uint column = tile * GGUF_COLUMN_COLUMNS + lane;
   float sums[Tensors][Rows];
-  fused_formats()(p.format, [&](auto f) {
+  output_formats<Out>()(p.format, [&](auto f) {
     typedef decltype(f) F;
     quant_pair_table<F>(shared.table, tid, GGUF_COLUMN_THREADS);
     column_dot<F, Rows>(input, p.rows, K, planes.w0, planes.w1, planes.meta, column, first, last, shared.table,

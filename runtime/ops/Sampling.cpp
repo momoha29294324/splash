@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -107,6 +108,22 @@ uint32_t Sampling::ranks(std::span<const SamplingPolicy> policies) noexcept {
     most = std::max(most, static_cast<uint32_t>(ranks));
   }
   return most;
+}
+
+std::optional<GgufMinPParams> Sampling::minPRanks(std::span<const SamplingPolicy> policies) noexcept {
+  if (policies.empty() || policies.size() > kMaximumLanes) return {};
+  GgufMinPParams params{};
+  for (const SamplingPolicy &policy : policies) {
+    if (!policy.samples() || policy.topK || !(policy.minP > 0) || policy.constrained || policy.penalties.active() ||
+        policy.excludesStopTokens || policy.excludedToken != SPLASH_NO_TOKEN)
+      return {};
+    // distribution_end computes the final cut on Metal. Keep a little extra on the low side
+    // for differences in log and rounding, including when min_p is close to one.
+    const float margin = -policy.temperature * std::log(policy.minP);
+    if (!std::isfinite(margin)) return {};
+    params.margin[params.lanes++] = margin + 0.01F + 0x1p-16F * margin;
+  }
+  return params;
 }
 
 void Sampling::rebuildPenaltyWords(std::span<uint32_t> words,
@@ -268,7 +285,8 @@ TargetSamplingParams Sampling::selection(std::span<const SamplingPolicy> policie
   requireBytes(buffers.argmaxValues, space.argmaxValuesBytes, "argmax value");
   requireBytes(buffers.argmaxIndices, space.argmaxIndicesBytes, "argmax index");
   if (params.ranked) {
-    if (!ranks(policies)) throw std::invalid_argument("a selection from a ranked head takes the greatest logits alone");
+    if (!ranks(policies) && !minPRanks(policies))
+      throw std::invalid_argument("a selection from a ranked head takes the greatest logits alone");
     requireBytes(buffers.ranks, end * sizeof(GgufRankedRow), "ranked row");
   }
   if (sampled) {

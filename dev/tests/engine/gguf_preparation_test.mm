@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -1366,6 +1367,41 @@ void checkPipelineOrder() {
         "a stage that fails ends the command in flight by its ticket and submits no other");
   run(0, SIZE_MAX);
   check(events.empty(), "no chunk, no command");
+}
+
+// All sixteen codes, unit scales and zero minima. Each group has mean squared residual 1.25.
+void checkQ4KHead(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr uint32_t rows = QUANT_TILE_ROWS, K = 256, stride = kQuantFormats[Q4K].block_bytes;
+  std::vector<uint8_t> input(kSourceOffset + rows * stride);
+  for (uint32_t r = 0; r < rows; ++r) {
+    auto *block = input.data() + kSourceOffset + r * stride;
+    block[1] = 0x3c;
+    std::fill_n(block + 4, 4, 1);
+    std::fill_n(block + 12, 4, 1);
+    for (uint32_t e = 0; e < 128; ++e) block[16 + e] = (e % 16) * 17;
+  }
+  const auto path = directory / "q4k-head-source";
+  splash::test::writeFile(path, input);
+  model::WeightSource source(path);
+  source.setDataOffset(kSourceOffset);
+  model::gguf::ImageBuilder builder("head.bin", 0, 0);
+  auto step = builder.planes(Q4K, rows, K, "output.weight");
+  step.sources.push_back({"output.weight", kQuantFormats[Q4K].ggml_type, 0, rows, stride, {}, &source});
+  builder.repack(std::move(step));
+  auto plan = std::make_shared<model::gguf::Image>(builder.finish());
+  model::gguf::splitHead(*plan);
+  model::WeightImages images(backend, "fixture");
+  auto file = model::loadImage(backend, images, "", plan, [] {});
+  const auto head = model::readHead(file, rows, K);
+  file.finish();
+  const char *enabled = std::getenv("SPLASH_HEAD2");
+  const bool split = !enabled || std::string_view(enabled) != "0";
+  check(head.ranks(4) == split, "SPLASH_HEAD2 did not choose the requested layout");
+  if (!split) return;
+  const auto &s = head.blocks().segments.front();
+  check(s.plane0.sizeBytes() == rows * K / 4 && s.plane1.sizeBytes() == rows * K / 4, "Q4_K head plane sizes");
+  for (uint32_t r = 0; r < rows; ++r)
+    check(std::abs(static_cast<const float *>(s.norms.contents())[r] - std::sqrt(1.25F)) < 1e-5F, "Q4_K head sigma");
 }
 
 // The load names the truncation and gives its memory back once the first chunk's command ended.
@@ -2822,6 +2858,7 @@ int main(int argc, char **argv) {
     checkMxfp8Blocks();
     // First of the GPU's, so that the peak allocation it checks against is its own.
     checkExecutor(backend, directory.path());
+    guarded("Q4_K head layout and sigma", [&] { checkQ4KHead(backend, directory.path()); });
     guarded("a load that fails mid-image", [&] { checkFailedLoad(backend, directory.path()); });
     guarded("preparation of the dense target", [&] { checkDense(backend, directory.path(), hashes); });
     guarded("preparation of the MoE target", [&] { checkMoe(backend, directory.path(), hashes); });
