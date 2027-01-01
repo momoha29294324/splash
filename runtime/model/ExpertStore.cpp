@@ -474,6 +474,8 @@ struct ExpertStore::Impl {
     uint32_t resident = 0;
     // These predict the block's routes (bind).
     ops::QuantizedSegment router, scalarGate;
+    // The router fitted to the block before's input (SPLASH_GUESS_ROUTERS); empty where not given.
+    ops::QuantizedSegment guess;
     metal::MetalBuffer selectionBias;
   };
   struct PartTiles final {
@@ -619,6 +621,8 @@ struct ExpertStore::Impl {
   void countLive();
   void publish();
 
+  metal::MetalBuffer guesses;
+  uint32_t guessFormat = GGUF_FMT_COUNT;
   metal::MetalBackend &backend;
   const ops::MoeShape shape;
   const Geometry geometry;
@@ -1858,6 +1862,28 @@ void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
   Impl::Block &streamed = impl.blocks.at(block);
   streamed.router = weights.router;
   streamed.scalarGate = weights.sharedScalarGate;
+  if (static const char *path = std::getenv("SPLASH_GUESS_ROUTERS"); path && block) {
+    // The file's size tells its format: BF16, Q8_0 or Q4_0 rows.
+    const uint64_t rows = uint64_t{impl.shape.experts} * impl.blocks.size();
+    const uint32_t inputs = impl.shape.routerInputs();
+    if (!impl.guesses) {
+      std::FILE *file = std::fopen(path, "rb");
+      if (!file) throw std::invalid_argument("SPLASH_GUESS_ROUTERS cannot be read");
+      std::fseek(file, 0, SEEK_END);
+      const uint64_t bytes = static_cast<uint64_t>(std::ftell(file));
+      std::rewind(file);
+      for (const uint32_t format : {GGUF_FMT_BF16, GGUF_FMT_Q80, GGUF_FMT_Q40})
+        if (bytes == rows * ops::QuantizedSegment::rowBytes(format, inputs)) impl.guessFormat = format;
+      if (impl.guessFormat != GGUF_FMT_COUNT)
+        impl.guesses = impl.backend.allocateBuffer(bytes, metal::BufferStorage::Shared, "experts/guess-routers");
+      const bool read = impl.guesses && std::fread(impl.guesses.contents(), 1, bytes, file) == bytes;
+      std::fclose(file);
+      if (!read) throw std::invalid_argument("SPLASH_GUESS_ROUTERS does not hold the model's routers");
+    }
+    const uint64_t bytes = impl.guesses.sizeBytes() / impl.blocks.size();
+    streamed.guess = ops::QuantizedSegment::rows(impl.guessFormat, impl.shape.experts, inputs,
+                                                 impl.backend.view(impl.guesses, block * bytes, bytes));
+  }
   streamed.selectionBias = weights.selectionBias;
   const Impl::Size &size = impl.sizes[streamed.size];
   const Impl::Kind &kind = impl.kinds[streamed.kind];
@@ -1900,7 +1926,8 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
     const ops::MoeBuffers &step = *parts.front().buffers;
     routed = {rows, step.lanes, step.laneRows};
     const Impl::Block &next = impl.blocks[block + 1];
-    ops::MoE::addRoutes(graph, step.routerInput ? step.routerInput : step.input, next.router, next.scalarGate,
+    ops::MoE::addRoutes(graph, step.routerInput ? step.routerInput : step.input,
+                        next.guess.plane0 ? next.guess : next.router, next.scalarGate,
                         next.selectionBias, impl.predictionScores, impl.predictionRoutes, impl.predictionWeights, rows,
                         shape,
                         parts.front().plan->configuration().router);
